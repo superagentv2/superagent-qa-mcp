@@ -1,6 +1,6 @@
 {
   "name": "superagent-qa",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Codex plugin for SuperAgent automation QA, admin debug, and database inspection workflows.",
   "author": {
     "name": "SuperAgent",
