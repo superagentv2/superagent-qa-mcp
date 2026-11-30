@@ -28,6 +28,16 @@ Django AI/tool behavior, **not WhatsApp delivery** or the WhatsApp transport.
 Text conversations are in memory; IDs are unavailable after server restart or
 owning MCP session cleanup. Await each send before another send or end.
 
+`conversationId` is the configured WhatsApp connection UUID used by Spring to
+resolve the owner for document tools: `QA_TEXT_CONNECTION_ID_DEV` or
+`QA_TEXT_CONNECTION_ID_STAGING`, with `QA_TEXT_CONNECTION_ID` as a DEV-only fallback.
+Missing or invalid UUID configuration blocks start. Only one open run per connection
+is allowed in this server process, across MCP sessions. A blocked second start names
+the open run ID; end that run first. Ending or session cleanup uses DELETE to reset
+Django's conversation state and releases the connection when cleanup finishes,
+including when cleanup fails.
+A rejected second run never deletes the open run's conversation.
+
 | Tool | Parameters | Return payload |
 | --- | --- | --- |
 | `text_conversation_start` | Required nonblank `scenario`; optional `environment` (default `DEV`). | Identity: `runId`, `environment`, `conversationId`, `state` (`active`, `blocked`, or `ended`), optional `blockedReason`. |
@@ -77,7 +87,8 @@ blocked. Blocked voice results set the MCP error flag.
 Both channels retain the latest 20 log entries. Entries contain `source`, `level`,
 `message`, and `at`. Messages are single lines capped at 500 characters, including
 an `…[truncated N chars]` marker when needed. Django trace events contribute at most
-one kind/name summary with a timestamp; nested event data, prompts, and tool results
+one summary with kind/name, timestamp, and available HTTP status, endpoint/path,
+tool name, error/message, and result/body summary. Raw prompts and tool definitions
 are excluded. These limits also apply to send/transcript responses containing logs.
 Transcript turns are retained intact, so conversation length can still grow the result.
 

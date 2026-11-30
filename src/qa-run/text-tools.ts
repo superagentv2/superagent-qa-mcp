@@ -3,10 +3,10 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Environment, QaMcpConfig } from "../config.js";
 import { result } from "../evidence.js";
-import { appendLog, capLogMessage, type InteractionLog } from "./logs.js";
+import { appendLog, capLogMessage, summarizeTraceEvent, type InteractionLog } from "./logs.js";
 
-type TextConfig = Partial<Pick<QaMcpConfig, "textAssistantBaseUrl" | "textAssistantBearerToken" | "textEnvironments">>;
-type Binding = { baseUrl?: URL; token: string; configProblem?: string };
+type TextConfig = Partial<Pick<QaMcpConfig, "textAssistantBaseUrl" | "textAssistantBearerToken" | "textConnectionId" | "textEnvironments">>;
+type Binding = { baseUrl?: URL; token: string; connectionId: string; configProblem?: string };
 type EndResult = {
   runId: string;
   environment: Environment;
@@ -30,18 +30,25 @@ class RunInputError extends Error {}
 /** Process-wide storage; each run is owned and evicted by its MCP session. */
 export class TextConversationRuns {
   private readonly runs = new Map<string, Run>();
+  private readonly connections = new Map<string, string>();
   constructor(private readonly config: TextConfig, private readonly request: typeof fetch = fetch) {}
 
   private bind(environment: Environment): Binding {
     const config = this.config.textEnvironments?.[environment]
       ?? (environment === "DEV" ? this.config : {});
-    const binding: Binding = { token: config.textAssistantBearerToken?.trim() ?? "" };
+    const binding: Binding = { token: config.textAssistantBearerToken?.trim() ?? "",
+      connectionId: config.textConnectionId?.trim().toLowerCase() ?? "" };
     const missing = [
       ...(!config.textAssistantBaseUrl?.trim() ? [`QA_TEXT_ASSISTANT_BASE_URL_${environment}`] : []),
       ...(!binding.token ? [`QA_TEXT_ASSISTANT_BEARER_TOKEN_${environment}`] : []),
+      ...(!binding.connectionId ? [`QA_TEXT_CONNECTION_ID_${environment}`] : []),
     ];
     if (missing.length) {
       binding.configProblem = `${environment} text client is not configured: set ${missing.join(", ")}`;
+      return binding;
+    }
+    if (!z.string().uuid().safeParse(binding.connectionId).success) {
+      binding.configProblem = `QA_TEXT_CONNECTION_ID_${environment} must be a UUID`;
       return binding;
     }
     try {
@@ -57,10 +64,16 @@ export class TextConversationRuns {
 
   start(scenario: string, sessionId = "local", environment: Environment = "DEV") {
     if (!scenario.trim()) throw new RunInputError("Scenario must be nonempty");
-    const run: Run = { runId: randomUUID(), conversationId: randomUUID(), sessionId, environment,
-      binding: this.bind(environment),
+    const binding = this.bind(environment);
+    const run: Run = { runId: randomUUID(), conversationId: binding.connectionId, sessionId, environment,
+      binding,
       transcript: [], logs: [], busy: false };
-    if (run.binding.configProblem) this.block(run, run.binding.configProblem);
+    if (binding.configProblem) this.block(run, binding.configProblem);
+    else {
+      const owner = this.connections.get(run.conversationId);
+      if (owner) this.block(run, `Connection already has open run ${owner}; end that run first`);
+      else this.connections.set(run.conversationId, run.runId);
+    }
     this.runs.set(run.runId, run);
     return this.identity(run);
   }
@@ -134,7 +147,7 @@ export class TextConversationRuns {
   private async endRun(run: Run): Promise<EndResult> {
     this.beginOperation(run);
     try {
-      if (!run.binding.configProblem) {
+      if (this.connections.get(run.conversationId) === run.runId) {
         for (let attempt = 0; attempt < 2; attempt++) {
           let response: Response;
           try {
@@ -154,6 +167,8 @@ export class TextConversationRuns {
     } catch (error) {
       this.block(run, this.transportReason("Text cleanup", error));
     }
+    // Hold ownership through DELETE (including its retry), even after session eviction.
+    if (this.connections.get(run.conversationId) === run.runId) this.connections.delete(run.conversationId);
     run.final = structuredClone({ runId: run.runId, environment: run.environment,
       state: run.blockedReason ? "blocked" : "ended", transcript: run.transcript, logs: run.logs,
       ...(run.blockedReason ? { blockedReason: run.blockedReason } : {}) });
@@ -210,10 +225,7 @@ export class TextConversationRuns {
     for (const event of Array.isArray(events) ? events : []) {
       if (!event || typeof event !== "object") continue;
       const item = event as { kind?: unknown; name?: unknown; at?: unknown };
-      const kind = typeof item.kind === "string" ? item.kind : "trace_event";
-      const name = typeof item.name === "string" ? item.name : "";
-      // Only summarize identifiers; never serialize event data, prompts, or tool results.
-      const message = JSON.parse(result({ message: name ? `${kind}: ${name}` : kind }).content[0].text).message as string;
+      const message = JSON.parse(result({ message: summarizeTraceEvent(event) }).content[0].text).message as string;
       const timestamp = typeof item.at === "string" && item.at.length <= 40 ? Date.parse(item.at) : NaN;
       appendLog(run.logs, { source: "django-text-trace", level: "info", message,
         at: Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : new Date().toISOString() });

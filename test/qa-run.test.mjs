@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { TextConversationRuns, registerTextTools } from "../dist/qa-run/text-tools.js";
 
-const config = { textAssistantBaseUrl: "https://django.example/", textAssistantBearerToken: "test-token" };
+const config = { textAssistantBaseUrl: "https://django.example/", textAssistantBearerToken: "test-token", textConnectionId: "11111111-1111-4111-8111-111111111111" };
 const reply = (text = "Hello") => Response.json({ text, model: "test-model", provider_response_id: "resp-1", trace: {
   events: [{ kind: "turn_completed", at: "2026-11-30T12:00:01Z", data: { text, authorization: "Bearer private" } }], omitted_events: 0,
 } });
@@ -16,7 +17,7 @@ test("multiple turns use canonical identities, full ordered history, bearer auth
   });
   const start = runs.start("Greeting");
   assert.match(start.runId, /^[0-9a-f-]{36}$/);
-  assert.match(start.conversationId, /^[0-9a-f-]{36}$/);
+  assert.equal(start.conversationId, config.textConnectionId);
   assert.equal(start.state, "active");
   assert.equal((await runs.send(start.runId, " Hi ")).reply, "Hello");
   await runs.send(start.runId, "Bye");
@@ -172,12 +173,15 @@ test("a text-client blocker remains visible after end", async () => {
 
 test("session close cleans only its open runs and evicts open and ended runs", async () => {
   const deleted = [];
-  const runs = new TextConversationRuns(config, async (url, options) => {
+  const settings = { ...config };
+  const runs = new TextConversationRuns(settings, async (url, options) => {
     if (options.method === "DELETE") { deleted.push(String(url)); return new Response(null, { status: 204 }); }
     return reply();
   });
   const open = runs.start("Open", "session-a");
+  settings.textConnectionId = randomUUID();
   const ended = runs.start("Ended", "session-a");
+  settings.textConnectionId = randomUUID();
   const other = runs.start("Other owner", "session-b");
   await runs.end(ended.runId);
   const closed = await runs.closeSession("session-a");
@@ -242,7 +246,8 @@ test("session close evicts runs despite cleanup failures", async () => {
 });
 
 test("registered session close chains existing hooks and cleans only its text runs", async () => {
-  const runs = new TextConversationRuns(config, async () => new Response(null, { status: 204 }));
+  const settings = { ...config };
+  const runs = new TextConversationRuns(settings, async () => new Response(null, { status: 204 }));
   let previousClosed = 0;
   const makeServer = () => ({ server: { onclose() { previousClosed++; } }, callbacks: new Map(),
     tool(name, _description, _schema, callback) { this.callbacks.set(name, callback); } });
@@ -252,6 +257,7 @@ test("registered session close chains existing hooks and cleans only its text ru
   registerTextTools(second, runs, "session-b");
   const start = async server => JSON.parse((await server.callbacks.get("text_conversation_start")({ scenario: "Owned" })).content[0].text);
   const a = await start(first);
+  settings.textConnectionId = randomUUID();
   const b = await start(second);
   await first.server.onclose();
   assert.equal(previousClosed, 1);
@@ -364,4 +370,72 @@ test("DELETE HTTP failures are not retried", async () => {
   assert.equal(ended.state, "blocked");
   assert.equal(attempts, 1);
   assert.equal(ended.logs.filter(log => /retry/i.test(log.message)).length, 0);
+});
+
+for (const connection of [undefined, "", "not-a-uuid"]) {
+  test(`missing/invalid connection blocks before HTTP: ${connection}`, async () => {
+    const runs = new TextConversationRuns({ ...config, textConnectionId: connection }, async () => assert.fail("No HTTP"));
+    const started = runs.start("Binding");
+    assert.equal(started.state, "blocked");
+    assert.match(started.blockedReason, /QA_TEXT_CONNECTION_ID_DEV/);
+    assert.equal((await runs.send(started.runId, "Hello")).state, "blocked");
+    assert.equal((await runs.end(started.runId)).state, "blocked");
+  });
+}
+
+test("a connection belongs to one open run across sessions; rejected cleanup cannot delete or unlock it", async () => {
+  const deleted = [];
+  const runs = new TextConversationRuns(config, async (url) => {
+    deleted.push(String(url));
+    return new Response(null, { status: 204 });
+  });
+  const owner = runs.start("Owner", "session-a");
+  const rejected = runs.start("Collision", "session-b");
+  assert.equal(rejected.state, "blocked");
+  assert.ok(rejected.blockedReason.includes(owner.runId));
+  assert.match(rejected.blockedReason, /end.*first/i);
+  await runs.end(rejected.runId);
+  await runs.closeSession("session-b");
+  assert.deepEqual(deleted, []);
+  assert.equal(runs.start("Still reserved").state, "blocked");
+  await runs.end(owner.runId);
+  assert.equal(deleted.length, 1);
+  assert.equal(runs.start("Reuse").state, "active");
+  await runs.end(owner.runId); // idempotent end must not release the new owner
+  assert.equal(runs.start("Still reserved again").state, "blocked");
+});
+
+for (const closeSession of [false, true]) {
+  test(`connection stays reserved through ${closeSession ? "session close" : "end"} and is released after failed cleanup`, async () => {
+    let finish;
+    const runs = new TextConversationRuns(config, () => new Promise(resolve => { finish = resolve; }));
+    const { runId } = runs.start("Owner", "session-a");
+    const ending = closeSession ? runs.closeSession("session-a") : runs.end(runId);
+    await Promise.resolve();
+    assert.equal(runs.start("Too early", "session-b").state, "blocked");
+    finish(new Response(null, { status: 503 }));
+    await ending;
+    assert.equal(runs.start("After cleanup", "session-b").state, "active");
+  });
+}
+
+test("spring_response trace includes status, endpoint, tool and bounded body/error without raw prompts", async () => {
+  const runs = new TextConversationRuns(config, async (_url, options) => options.method === "DELETE"
+    ? new Response(null, { status: 204 }) : Response.json({ text: "Done", trace: { events: [
+      { kind: "spring_response", at: "2026-11-30T12:00:01Z", data: { status: 503, path: "/documents/search", tool_name: "contract_search", body: "temporarily unavailable ".repeat(10000), prompts: "RAW-PROMPT", tools: [{ definition: "RAW-TOOL" }] } },
+      { kind: "tool_failed", data: { error: { message: "lookup failed", prompt: "RAW-PROMPT", tools: "RAW-TOOL" }, result: { summary: "no documents", prompt: "RAW-PROMPT" } } },
+      { kind: "spring_response", data: { status: 500, body: JSON.stringify({ error: "service unavailable", prompt: "RAW-PROMPT", tools: "RAW-TOOL" }) } },
+    ] } }));
+  const { runId } = runs.start("Trace context");
+  await runs.send(runId, "Hello");
+  const ended = await runs.end(runId);
+  const lines = ended.logs.filter(log => log.source === "django-text-trace");
+  assert.equal(lines.length, 3);
+  assert.match(lines[0].message, /spring_response.*status=503.*path=\/documents\/search.*tool_name=contract_search.*body=temporarily unavailable/);
+  assert.match(lines[0].message, /…\[truncated \d+ chars\]$/);
+  assert.match(lines[1].message, /lookup failed.*no documents/);
+  assert.match(lines[2].message, /status=500.*error=service unavailable/);
+  assert.doesNotMatch(JSON.stringify(ended), /RAW-PROMPT|RAW-TOOL/);
+  assert.ok(lines.every(line => line.message.length <= 500));
+  assert.ok(JSON.stringify(ended).length < 20000);
 });
