@@ -11,7 +11,10 @@ type Call = {
   client?: VoiceClient;
   active: boolean;
   busy: boolean;
+  replyGeneration?: number;
+  replies?: VoiceTurn[];
   initialAgent?: string;
+  initialReadyAt?: number;
   replacements: Set<string>;
   remoteEnded?: boolean;
   finalized?: boolean;
@@ -21,6 +24,9 @@ type Call = {
   listeners: Set<() => void>;
   disconnecting?: Promise<void>;
 };
+// Matches superagentv2_agentv2/django_project/apps/voice_assistant/livekit/handoff.py
+// wait_for_initialization(..., timeout: float = 15).
+const WORKFLOW_INITIALIZATION_TIMEOUT_MS = 15_000;
 const now = () => new Date().toISOString();
 
 export class VoiceCallManager {
@@ -63,12 +69,23 @@ export class VoiceCallManager {
     } else if (event.type === "text") {
       const initial = event.identity === call.initialAgent;
       const replacement = call.replacements.has(event.identity);
-      call.result.transcript.push({ role: "assistant", text: event.text, at: event.at,
+      const turn: VoiceTurn = { role: "assistant", text: event.text, at: event.at,
         agentIdentity: event.identity, agent: initial ? "legacy" : replacement ? "v2" : "unknown",
-        attribution: initial ? "ordinary-call-route" : replacement ? "observed-participant-replacement" : "unconfirmed" });
+        attribution: initial ? "ordinary-call-route" : replacement ? "observed-participant-replacement" : "unconfirmed" };
+      if (initial) call.initialReadyAt ??= Date.now();
+      call.result.transcript.push(turn);
+      if (call.replies && (event.generation === undefined || event.generation === call.replyGeneration)) call.replies.push(turn);
       if (replacement) this.handoff(call, event.identity, event.at);
       call.idle.delete(event.identity);
-    } else if (event.type === "idle") call.idle.add(event.identity);
+    } else if (event.type === "input") call.replyGeneration = event.generation;
+    else if (event.type === "busy") {
+      call.idle.delete(event.identity);
+      if (event.speech && event.identity === call.initialAgent) call.initialReadyAt ??= Date.now();
+    }
+    else if (event.type === "idle") {
+      call.idle.add(event.identity);
+      if (event.identity === call.initialAgent) call.initialReadyAt ??= Date.now();
+    }
     else if (event.type === "disconnect") {
       if (call.result.transcript.some(turn => turn.role === "assistant")) {
         call.remoteEnded = true;
@@ -95,6 +112,18 @@ export class VoiceCallManager {
       signal?.addEventListener("abort", check, { once: true });
       check();
     });
+  }
+  private async greeting(call: Call, signal?: AbortSignal): Promise<string | null> {
+    const turns = () => call.result.transcript.filter(turn => turn.role === "assistant" && turn.agentIdentity === call.initialAgent);
+    const complete = () => !!call.initialAgent && call.idle.has(call.initialAgent) && turns().length > 0;
+    if (complete()) return turns().map(turn => turn.text).join("\n");
+    const remaining = Math.max(0, call.initialReadyAt! + WORKFLOW_INITIALIZATION_TIMEOUT_MS - Date.now());
+    let expired = remaining === 0;
+    const timer = setTimeout(() => { expired = true; this.notify(call); }, remaining);
+    try {
+      await this.wait(call, () => complete() || expired, signal);
+      return !expired && complete() ? turns().map(turn => turn.text).join("\n") : null;
+    } finally { clearTimeout(timer); }
   }
   private get(callId: string) {
     const call = this.calls.get(callId);
@@ -127,6 +156,7 @@ export class VoiceCallManager {
     this.calls.set(call.result.callId, call);
     if (scenario) this.log(call, `Scenario: ${scenario}`);
     let failureCategory = "configuration_invalid";
+    let initialGreeting: string | null = null;
     try {
       if (configProblem) throw new Error(configProblem);
       const backend = new URL(config.backendUrl);
@@ -139,18 +169,19 @@ export class VoiceCallManager {
       failureCategory = "livekit_connect_failed";
       call.client = await this.factory(event => this.event(call, event));
       if (!call.active) { await call.client.disconnect(); throw new Error("Call ended during client creation"); }
-      // RTC has its own connection timeout. No QA call duration or response timer is added.
+      // RTC owns connection timing; greeting completion is bounded after observed readiness.
       const cancel = () => { this.blocked(call, "Voice operation cancelled"); void this.disconnect(call); };
       signal?.addEventListener("abort", cancel, { once: true });
       try {
         signal?.throwIfAborted();
         await call.client.connect(token.url, token.token);
         failureCategory = "agent_not_ready";
-        await this.wait(call, () => call.idle.size > 0, signal);
+        await this.wait(call, () => call.initialReadyAt !== undefined, signal);
+        initialGreeting = await this.greeting(call, signal);
       } finally { signal?.removeEventListener("abort", cancel); }
       this.log(call, "Caller connected; agent ready; no microphone published");
       return { callId: call.result.callId, environment: call.result.environment, roomName: call.result.roomName,
-        greeting: call.result.transcript.filter(turn => turn.role === "assistant").map(turn => turn.text).join("\n") || undefined };
+        greeting: initialGreeting };
     } catch (error) {
       if (signal?.aborted || !call.active && !call.remoteEnded) failureCategory = "cancelled";
       this.log(call, `Voice call start failed: ${failureCategory}`, "error");
@@ -168,8 +199,10 @@ export class VoiceCallManager {
     if (call.busy) throw new Error("Another operation is in progress for this call");
     if (!text.trim()) throw new Error("Text must not be blank");
     call.busy = true;
-    const offset = call.result.transcript.length;
-    const replies = () => call.result.transcript.slice(offset).filter(turn => turn.role === "assistant");
+    const received: VoiceTurn[] = [];
+    call.replies = received;
+    call.replyGeneration = undefined;
+    const replies = () => received;
     const response = () => ({ callId, environment: call.result.environment, roomName: call.result.roomName, reply: replies().map(turn => turn.text).join("\n"),
       turns: structuredClone(replies()), handoffs: structuredClone(call.result.handoffs) });
     try {
@@ -184,7 +217,7 @@ export class VoiceCallManager {
       this.blocked(call, "Voice reply failed, was cancelled, or the call ended before completion");
       await this.disconnect(call);
       return structuredClone(call.result);
-    } finally { call.busy = false; }
+    } finally { call.busy = false; call.replies = undefined; }
   }
   transcript(callId: string) {
     const call = this.get(callId);

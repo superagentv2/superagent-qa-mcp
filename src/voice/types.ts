@@ -37,7 +37,9 @@ export type VoiceConfig = {
 };
 export type VoiceEvent =
   | { type: "participant"; identity: string; connected: boolean }
-  | { type: "text"; identity: string; text: string; at: string }
+  | { type: "text"; identity: string; text: string; at: string; generation?: number }
+  | { type: "input"; generation: number }
+  | { type: "busy"; identity: string; speech?: boolean }
   | { type: "idle"; identity: string }
   | { type: "disconnect" }
   | { type: "error"; message: string };

@@ -45,13 +45,17 @@ operations before deletion, and evicts that session's conversations.
 
 A call starts as the configured user on the legacy worker and may hand off to v2
 in the same room. It publishes no microphone; typed text supplies caller input.
-Start waits for agent readiness, and send waits for assistant transcription and
-a listening state. There is no additional response-duration limit; cancel or hang
-up to stop waiting. Finish the active call before starting another and serialize sends.
+Start waits for agent readiness, then waits up to the product's existing 15-second
+workflow-initialization window for the first greeting to complete. A completed
+greeting is returned as `greeting`; otherwise it is `null` at the deadline. Speech
+that completes later is still retained in the transcript.
+Send waits for assistant transcription and a listening state, excluding streams
+that opened before the user input was sent. There is no additional response-duration
+limit; cancel or hang up to stop waiting. Finish the active call before starting another and serialize sends.
 
 | Tool | Parameters | Return payload |
 | --- | --- | --- |
-| `voice_call_start` | Optional string `scenario`; optional `environment` (default `DEV`). | On success: `callId`, `environment`, `roomName`, optional `greeting`. On failure: blocked call state with short logs. |
+| `voice_call_start` | Optional string `scenario`; optional `environment` (default `DEV`). | On success: `callId`, `environment`, `roomName`, `greeting` (completed initial speech, or `null` if none completes within the 15-second window; later speech remains in the transcript). On failure: blocked call state with short logs. |
 | `voice_call_send_text` | Required string `callId`, trimmed nonblank `text`. | Normally `callId`, `environment`, `roomName`, `reply`, assistant `turns`, and `handoffs`. Inactive or failed calls return their stored call state. |
 | `voice_call_transcript` | Required string `callId`. | `callId`, `environment`, `roomName`, `active`, `transcript`, `handoffs`, `logs`, optional `blockedReason`. |
 | `voice_call_hang_up` | Required string `callId` only. | `callId`, `environment`, `state`, `transcript`, `logs`, optional `blockedReason`. Repeated hang-up returns the original result. |

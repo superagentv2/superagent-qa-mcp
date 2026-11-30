@@ -8,7 +8,7 @@ const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSO
   ...(value && typeof value === "object" && (("status" in value && value.status === "blocked") || ("state" in value && value.state === "blocked")) ? { isError: true } : {}) });
 
 export function registerVoiceTools(server: McpServer, calls = new VoiceCallManager(loadVoiceConfig)) {
-  server.tool("voice_call_start", "Start a voice interaction in DEV (default) or STAGING (production data). Wait for agent readiness; send typed input without a microphone.",
+  server.tool("voice_call_start", "Start a voice interaction in DEV (default) or STAGING (production data). Wait for agent readiness; send typed input without a microphone. Returns greeting text or null.",
     { scenario: z.string().optional(), environment: z.enum(["DEV", "STAGING"]).default("DEV") },
     async ({ scenario, environment }, extra) => json(await calls.start(scenario, extra.signal, environment)));
   server.tool("voice_call_send_text", "Send typed input and wait for completed assistant speech. Cancel or hang up to stop waiting.",
