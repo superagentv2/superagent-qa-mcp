@@ -16,8 +16,10 @@ npm run dev
 ```env
 QA_RUNNER_URL=http://localhost:8090
 QA_RUNNER_TOKEN=
-QA_TEXT_ASSISTANT_BASE_URL=
-QA_TEXT_ASSISTANT_BEARER_TOKEN=
+QA_TEXT_ASSISTANT_BASE_URL_DEV=
+QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV=
+QA_TEXT_ASSISTANT_BASE_URL_STAGING=
+QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING=
 MCP_TRANSPORT=stdio
 MCP_HOST=127.0.0.1
 MCP_PORT=3009
@@ -526,11 +528,33 @@ codex mcp add superagent_qa \
 
 ## Interactive text QA runs
 
-Set `QA_TEXT_ASSISTANT_BASE_URL` to the Django service root (not the QA runner or
-Spring backend), and `QA_TEXT_ASSISTANT_BEARER_TOKEN` to its `DJANGO_SERVICE_TOKEN`.
-These settings are independent of the existing MCP and evidence tokens.
+Both start tools accept optional `environment: "DEV" | "STAGING"`, defaulting to
+`"DEV"`. **STAGING carries production data.** A run/call stays bound to its selected
+environment and settings for its entire lifetime; subsequent tools use its handle
+and take no environment parameter. Missing settings immediately block the run/call
+with a reason naming the missing suffixed variables. There is no cross-environment
+fallback.
 
-- `text_conversation_start({scenario})` returns `{runId, conversationId, state, blockedReason?}`.
+| Purpose | DEV variable | STAGING variable |
+| --- | --- | --- |
+| Django service root | `QA_TEXT_ASSISTANT_BASE_URL_DEV` | `QA_TEXT_ASSISTANT_BASE_URL_STAGING` |
+| Django service bearer token | `QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV` | `QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING` |
+| Spring API base | `QA_VOICE_BACKEND_URL_DEV` | `QA_VOICE_BACKEND_URL_STAGING` |
+| Spring API key | `QA_VOICE_API_KEY_DEV` | `QA_VOICE_API_KEY_STAGING` |
+| Voice caller user ID | `QA_VOICE_USER_ID_DEV` | `QA_VOICE_USER_ID_STAGING` |
+
+For each setting, the nonempty suffixed variable takes precedence. The original
+unsuffixed variables remain **DEV-only fallbacks** when that DEV setting is absent
+or blank. STAGING never uses unsuffixed or DEV values. `QA_VOICE_TIME_ZONE` remains
+optional and shared between environments.
+
+The text base URL is the Django service root (not the QA runner or Spring backend),
+and the bearer token is its `DJANGO_SERVICE_TOKEN`. These settings are independent
+of the existing MCP and evidence tokens. `qa_data_capabilities_get` includes `text`
+and `voice` booleans per environment for required-setting presence; these do not
+probe connectivity or validate credentials.
+
+- `text_conversation_start({scenario, environment?})` returns `{runId, conversationId, environment, state, blockedReason?}`.
 - `text_conversation_send({runId, message})` adds the user message and reply, returning the same identity plus `reply` (null when blocked). Await each turn.
 - `text_conversation_transcript({runId})` returns the identity plus `transcript: [{role, text, at}]`.
 - `text_conversation_end({runId, status: "pass"|"fail", expected, actual})` attempts Django conversation cleanup, then returns `{conversationId, report, markdown}`. Repeating end returns the original result.
@@ -547,22 +571,24 @@ errors; blocked runs can never pass. Otherwise the caller supplies the verdict.
 
 `src/qa-run/report.ts` exports `QaRunStatus`, `QaRunReport`, `QaRunReportInput`,
 `buildQaRunReport(input)`, and `renderQaRunMarkdown(report)` for both adapters.
+The JSON report and markdown include the bound `environment`.
 The JSON retains all captured transcript and trace evidence; markdown includes
 the last 12 transcript turns and up to 20 relevant logs. No independent server
 log collection is performed; logs contain request outcomes and returned Django
 trace events (with the existing evidence redaction).
 ## Ordinary voice calls (legacy → v2)
 
-Configure `QA_VOICE_BACKEND_URL` (Spring API base, including `/api` when applicable),
-`QA_VOICE_API_KEY`, and `QA_VOICE_USER_ID` in the MCP process environment.
+Configure the per-environment `QA_VOICE_BACKEND_URL_DEV` / `_STAGING` (Spring API
+base, including `/api` when applicable), `QA_VOICE_API_KEY_DEV` / `_STAGING`, and
+`QA_VOICE_USER_ID_DEV` / `_STAGING` variables listed above in the MCP process environment.
 `QA_VOICE_TIME_ZONE` is optional and defaults to the local IANA timezone.
 The API key authenticates to Spring; the configured user ID supplies caller identity.
 No Clerk token or LiveKit administrative credentials are needed.
 
-- `voice_call_start({scenario?})` → `{callId, roomName, greeting?}` after agent readiness.
+- `voice_call_start({scenario?, environment?})` → `{callId, roomName, environment, greeting?}` after agent readiness.
 - `voice_call_send_text({callId, text})` → `{reply, turns, handoffs, ...}` after completed transcription streams and the replying agent's listening state.
-- `voice_call_transcript({callId})` → captured turns, logs, handoffs, and active state.
-- `voice_call_hang_up({callId, status: "pass" | "fail", expected?, actual?})` → `VoiceCallResult`.
+- `voice_call_transcript({callId})` → captured turns, logs, handoffs, bound environment, and active state.
+- `voice_call_hang_up({callId, status: "pass" | "fail", expected?, actual?})` → `VoiceCallResult`, including the bound `environment`.
 
 Only one call is active per MCP session; its call IDs cannot be used from another
 session. Hang up before opening another call. Transcript data is in memory for the
@@ -605,7 +631,7 @@ your shell to the approved DEV values. From this checkout, run:
 node --input-type=module <<'JS'
 import { VoiceCallManager } from './dist/voice/call-manager.js';
 import { loadVoiceConfig } from './dist/voice/voice-tools.js';
-const calls = new VoiceCallManager(loadVoiceConfig());
+const calls = new VoiceCallManager(loadVoiceConfig);
 try {
   const call = await calls.start('manual DEV smoke');
   console.log(JSON.stringify(call, null, 2));

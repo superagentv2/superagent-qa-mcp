@@ -1,6 +1,7 @@
 import { Pool, type PoolClient } from "pg";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { loadTextConfig, loadVoiceConfig } from "./config.js";
 import { databasePoolConfig } from "./database-connection.js";
 
 type Environment = "DEV" | "STAGING";
@@ -141,6 +142,8 @@ export function registerEvidenceTools(server: McpServer) {
     async () => result({ environments: (["DEV", "STAGING"] as const).map((env) => ({
       environment: env, production_data: env === "STAGING", database: Boolean(settings(env).databaseUrl),
       backend: Boolean(settings(env).backendUrl && settings(env).backendToken),
+      text: Boolean(loadTextConfig(env).textAssistantBaseUrl && loadTextConfig(env).textAssistantBearerToken),
+      voice: Boolean(loadVoiceConfig(env).backendUrl && loadVoiceConfig(env).apiKey && loadVoiceConfig(env).userId),
     })), access: "read-only", shared_mcp_token: true }));
 
   server.tool("qa_text_users_list", "Page through VAREA users with archived WhatsApp links", {

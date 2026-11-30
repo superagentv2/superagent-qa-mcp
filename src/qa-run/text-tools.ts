@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { QaMcpConfig } from "../config.js";
+import type { Environment, QaMcpConfig } from "../config.js";
 import { result } from "../evidence.js";
 import { buildQaRunReport, renderQaRunMarkdown, type QaRunReport } from "./report.js";
 
-type TextConfig = Partial<Pick<QaMcpConfig, "textAssistantBaseUrl" | "textAssistantBearerToken">>;
+type TextConfig = Partial<Pick<QaMcpConfig, "textAssistantBaseUrl" | "textAssistantBearerToken" | "textEnvironments">>;
+type Binding = { baseUrl?: URL; token: string; configProblem?: string };
 type Verdict = { status: "pass" | "fail"; expected: string; actual: string };
 type EndResult = { conversationId: string; report: QaRunReport; markdown: string };
-type Run = Pick<QaRunReport, "runId" | "scenario" | "startedAt" | "transcript" | "logs" | "adapterSignals" | "blockedReason"> & {
+type Run = Pick<QaRunReport, "runId" | "environment" | "scenario" | "startedAt" | "transcript" | "logs" | "adapterSignals" | "blockedReason"> & {
+  binding: Binding;
   conversationId: string;
   sessionId: string;
   pending?: Promise<void>;
@@ -22,31 +24,37 @@ class RunInputError extends Error {}
 /** Process-wide storage; each run is owned and evicted by its MCP session. */
 export class TextConversationRuns {
   private readonly runs = new Map<string, Run>();
-  private readonly baseUrl?: URL;
-  private readonly configProblem?: string;
-  private readonly token: string;
+  constructor(private readonly config: TextConfig, private readonly request: typeof fetch = fetch) {}
 
-  constructor(config: TextConfig, private readonly request: typeof fetch = fetch) {
-    this.token = config.textAssistantBearerToken?.trim() ?? "";
-    if (!config.textAssistantBaseUrl?.trim() || !this.token) {
-      this.configProblem = "Text client is not configured: set QA_TEXT_ASSISTANT_BASE_URL and QA_TEXT_ASSISTANT_BEARER_TOKEN";
-      return;
+  private bind(environment: Environment): Binding {
+    const config = this.config.textEnvironments?.[environment]
+      ?? (environment === "DEV" ? this.config : {});
+    const binding: Binding = { token: config.textAssistantBearerToken?.trim() ?? "" };
+    const missing = [
+      ...(!config.textAssistantBaseUrl?.trim() ? [`QA_TEXT_ASSISTANT_BASE_URL_${environment}`] : []),
+      ...(!binding.token ? [`QA_TEXT_ASSISTANT_BEARER_TOKEN_${environment}`] : []),
+    ];
+    if (missing.length) {
+      binding.configProblem = `${environment} text client is not configured: set ${missing.join(", ")}`;
+      return binding;
     }
     try {
-      const url = new URL(config.textAssistantBaseUrl);
+      const url = new URL(config.textAssistantBaseUrl!);
       if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
       url.pathname = `${url.pathname.replace(/\/+$/, "")}/`;
-      this.baseUrl = url;
+      binding.baseUrl = url;
     } catch {
-      this.configProblem = "QA_TEXT_ASSISTANT_BASE_URL must be an HTTP(S) base URL without credentials, query, or fragment";
+      binding.configProblem = `QA_TEXT_ASSISTANT_BASE_URL_${environment} must be an HTTP(S) base URL without credentials, query, or fragment`;
     }
+    return binding;
   }
 
-  start(scenario: string, sessionId = "local") {
+  start(scenario: string, sessionId = "local", environment: Environment = "DEV") {
     if (!scenario.trim()) throw new RunInputError("Scenario must be nonempty");
-    const run: Run = { runId: randomUUID(), conversationId: randomUUID(), sessionId, scenario,
+    const run: Run = { runId: randomUUID(), conversationId: randomUUID(), sessionId, scenario, environment,
+      binding: this.bind(environment),
       startedAt: new Date().toISOString(), transcript: [], logs: [], adapterSignals: [], busy: false };
-    if (this.configProblem) this.block(run, this.configProblem);
+    if (run.binding.configProblem) this.block(run, run.binding.configProblem);
     this.runs.set(run.runId, run);
     return this.identity(run);
   }
@@ -66,9 +74,9 @@ export class TextConversationRuns {
     run.transcript.push({ role: "user", text: message, at: new Date().toISOString() });
     const turnId = randomUUID();
     try {
-      const response = await this.request(new URL("internal/text-assistant/respond/", this.baseUrl), {
+      const response = await this.request(new URL("internal/text-assistant/respond/", run.binding.baseUrl), {
         method: "POST", redirect: "error",
-        headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
+        headers: { Authorization: `Bearer ${run.binding.token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ conversation_id: run.conversationId, turn_id: turnId,
           messages: run.transcript.map(turn => ({ role: turn.role, content: turn.text })) }),
       });
@@ -124,9 +132,9 @@ export class TextConversationRuns {
   private async endRun(run: Run, verdict: Verdict): Promise<EndResult> {
     this.beginOperation(run);
     try {
-      if (!this.configProblem) {
-        const response = await this.request(new URL(`internal/text-assistant/conversations/${run.conversationId}/`, this.baseUrl), {
-          method: "DELETE", redirect: "error", headers: { Authorization: `Bearer ${this.token}` },
+      if (!run.binding.configProblem) {
+        const response = await this.request(new URL(`internal/text-assistant/conversations/${run.conversationId}/`, run.binding.baseUrl), {
+          method: "DELETE", redirect: "error", headers: { Authorization: `Bearer ${run.binding.token}` },
         });
         this.log(run, "info", `Cleanup HTTP ${response.status}; conversation_id=${run.conversationId}`);
         if (!response.ok) this.block(run, `Text cleanup failed with HTTP ${response.status}; conversation_id=${run.conversationId}`);
@@ -134,7 +142,7 @@ export class TextConversationRuns {
     } catch (error) {
       this.block(run, this.transportReason("Text cleanup", error));
     }
-    const report = buildQaRunReport({ runId: run.runId, channel: "text", scenario: run.scenario,
+    const report = buildQaRunReport({ runId: run.runId, environment: run.environment, channel: "text", scenario: run.scenario,
       startedAt: run.startedAt, ...verdict, blockedReason: run.blockedReason,
       transcript: run.transcript, logs: run.logs, adapterSignals: run.adapterSignals });
     run.final = { conversationId: run.conversationId, report, markdown: renderQaRunMarkdown(report) };
@@ -165,7 +173,7 @@ export class TextConversationRuns {
   }
 
   private identity(run: Run) {
-    return { runId: run.runId, conversationId: run.conversationId,
+    return { runId: run.runId, environment: run.environment, conversationId: run.conversationId,
       state: run.final ? "ended" as const : run.blockedReason ? "blocked" as const : "active" as const,
       ...(run.blockedReason ? { blockedReason: run.blockedReason } : {}) };
   }
@@ -219,8 +227,9 @@ export function registerTextTools(server: McpServer, runs: TextConversationRuns,
         text: error instanceof RunInputError ? error.message : "Text QA operation failed; check server logs" }] };
     }
   };
-  server.tool("text_conversation_start", "Start an in-memory Django text AI QA run. Does not exercise WhatsApp delivery.",
-    { scenario: nonempty }, async ({ scenario }) => call(() => runs.start(scenario, sessionId)));
+  server.tool("text_conversation_start", "Start an in-memory Django text AI QA run in DEV (default) or STAGING (production data). Does not exercise WhatsApp delivery.",
+    { scenario: nonempty, environment: z.enum(["DEV", "STAGING"]).default("DEV") },
+    async ({ scenario, environment }) => call(() => runs.start(scenario, sessionId, environment)));
   server.tool("text_conversation_send", "Send one user message and append Django's reply. Await each send before sending another. Client or service failures block the run.",
     { runId, message: nonempty }, async ({ runId, message }) => call(() => runs.send(runId, message)));
   server.tool("text_conversation_transcript", "Read the ordered user/assistant transcript of an active or ended text run.",

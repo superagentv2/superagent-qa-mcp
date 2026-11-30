@@ -1,3 +1,5 @@
+import type { Environment } from "../config.js";
+
 export type VoiceTurn = {
   role: "user" | "assistant";
   text: string;
@@ -8,6 +10,7 @@ export type VoiceTurn = {
 };
 export type VoiceCallResult = {
   callId: string;
+  environment: Environment;
   roomName: string;
   status: "pass" | "fail" | "blocked" | "ended";
   blockedReason?: string;

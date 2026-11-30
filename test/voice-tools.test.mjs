@@ -221,7 +221,7 @@ test("tool surface has only requested inputs and cleanup on MCP close", async ()
   const f = fixture();
   registerVoiceTools(server, f.calls);
   assert.deepEqual([...registered.keys()], ["voice_call_start", "voice_call_send_text", "voice_call_transcript", "voice_call_hang_up"]);
-  assert.deepEqual(Object.keys(registered.get("voice_call_start").schema), ["scenario"]);
+  assert.deepEqual(Object.keys(registered.get("voice_call_start").schema), ["scenario", "environment"]);
   assert.deepEqual(Object.keys(registered.get("voice_call_send_text").schema), ["callId", "text"]);
   const result = await registered.get("voice_call_start").callback({}, { signal: new AbortController().signal });
   assert.ok(JSON.parse(result.content[0].text).callId);

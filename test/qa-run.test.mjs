@@ -12,7 +12,7 @@ const reply = (text = "Hello") => Response.json({ text, model: "test-model", pro
 const summary = { status: "pass", expected: "Greets the user", actual: "Greeted the user" };
 
 test("report computes duration and cannot turn a blocked run into a pass", () => {
-  const report = buildQaRunReport({ runId: "r", channel: "voice", scenario: "Greeting", status: "pass",
+  const report = buildQaRunReport({ runId: "r", environment: "DEV", channel: "voice", scenario: "Greeting", status: "pass",
     blockedReason: "Missing adapter", startedAt: "2026-11-30T12:00:00Z", endedAt: "2026-11-30T12:00:02Z",
     transcript: [{ role: "user", text: "Hello", at: "2026-11-30T12:00:01Z" }],
     logs: [{ source: "adapter", level: "error", message: "Offline", at: "2026-11-30T12:00:02Z" }],
@@ -159,7 +159,7 @@ test("registered tools return JSON payloads and reject invalid verdicts", async 
 
 test("stdio server exposes all text tools and reports missing adapter configuration without network", async () => {
   const transport = new StdioClientTransport({ command: process.execPath, args: ["dist/index.js"],
-    env: { ...process.env, MCP_TRANSPORT: "stdio", QA_TEXT_ASSISTANT_BASE_URL: "", QA_TEXT_ASSISTANT_BEARER_TOKEN: "" } });
+    env: { ...process.env, MCP_TRANSPORT: "stdio", QA_TEXT_ASSISTANT_BASE_URL: "", QA_TEXT_ASSISTANT_BEARER_TOKEN: "", QA_TEXT_ASSISTANT_BASE_URL_DEV: "", QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV: "" } });
   const client = new Client({ name: "text-run-test", version: "1.0.0" });
   try {
     await client.connect(transport);

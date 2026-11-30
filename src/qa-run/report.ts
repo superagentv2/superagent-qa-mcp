@@ -1,7 +1,10 @@
+import type { Environment } from "../config.js";
+
 export type QaRunStatus = "pass" | "fail" | "blocked";
 
 export interface QaRunReport {
   runId: string;
+  environment: Environment;
   channel: "text" | "voice";
   scenario: string;
   expected?: string;
@@ -51,6 +54,7 @@ export function renderQaRunMarkdown(report: QaRunReport): string {
   const logs = (relevantLogs.length ? relevantLogs : report.logs).slice(-20);
   return [
     `### QA run: ${report.runId} (${report.channel})`,
+    `**Environment:** ${report.environment}`,
     `**Scenario**\n${quote(report.scenario)}`,
     `**Expected**\n${quote(report.expected ?? "Not supplied")}`,
     `**Actual**\n${quote(report.actual ?? "Not supplied")}`,
