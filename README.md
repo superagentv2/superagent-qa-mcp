@@ -324,6 +324,21 @@ codex plugin remove superagent-qa
 codex plugin add superagent-qa@superagent
 ```
 
+### Install in Claude Code
+
+Run these commands inside Claude Code:
+
+```text
+/plugin marketplace add superagentv2/superagent-qa-mcp
+/plugin install superagent-qa@superagent
+```
+
+`MCP_TOKEN` must be set in the environment Claude Code starts from. Restart
+Claude Code after setting it so the plugin can authenticate to the hosted MCP.
+The Claude plugin uses `.claude-plugin/plugin.json` and `.claude-mcp.json`,
+which sends `Authorization: Bearer ${MCP_TOKEN}`; the Codex plugin keeps its
+separate configuration. Both plugins share the skills in `skills/`.
+
 ### Set MCP_TOKEN Permanently
 
 The plugin reads the admin-facing MCP token from the `MCP_TOKEN` environment
