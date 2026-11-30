@@ -14,6 +14,7 @@
     "test": "npm run build && node --test test/*.test.mjs"
   },
   "dependencies": {
+    "@livekit/rtc-node": "^1.2.3",
     "@modelcontextprotocol/sdk": "^1.18.0",
     "dotenv": "^16.4.7",
     "pg": "^8.23.1",

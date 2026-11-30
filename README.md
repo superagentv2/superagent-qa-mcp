@@ -551,3 +551,79 @@ The JSON retains all captured transcript and trace evidence; markdown includes
 the last 12 transcript turns and up to 20 relevant logs. No independent server
 log collection is performed; logs contain request outcomes and returned Django
 trace events (with the existing evidence redaction).
+## Ordinary voice calls (legacy → v2)
+
+Configure `QA_VOICE_BACKEND_URL` (Spring API base, including `/api` when applicable),
+`QA_VOICE_API_KEY`, and `QA_VOICE_USER_ID` in the MCP process environment.
+`QA_VOICE_TIME_ZONE` is optional and defaults to the local IANA timezone.
+The API key authenticates to Spring; the configured user ID supplies caller identity.
+No Clerk token or LiveKit administrative credentials are needed.
+
+- `voice_call_start({scenario?})` → `{callId, roomName, greeting?}` after agent readiness.
+- `voice_call_send_text({callId, text})` → `{reply, turns, handoffs, ...}` after completed transcription streams and the replying agent's listening state.
+- `voice_call_transcript({callId})` → captured turns, logs, handoffs, and active state.
+- `voice_call_hang_up({callId, status: "pass" | "fail", expected?, actual?})` → `VoiceCallResult`.
+
+Only one call is active per MCP session; its call IDs cannot be used from another
+session. Hang up before opening another call. Transcript data is in memory for the
+MCP session. Closing the session disconnects its active call. No call-duration or
+reply timeout is added: existing service/SDK/client timeouts and MCP cancellation
+still apply. Cancellation or transport/evidence failures produce `blocked`, even
+if a subsequent hang-up requests `pass`. Pass/fail is the caller's assessment,
+not an automatic correctness evaluation.
+
+Calls use exactly `{userId, participantName: "User", timeZone}` at
+`POST /v1/livekit/token`. The initial worker is legacy. Its normal natural-language
+workflow handoff may dispatch v2 into the **same room**; the caller stays connected.
+The Node `@livekit/rtc-node` client subscribes existing and newly published agent
+audio tracks without publishing a microphone, broadcasts typed input on `lk.chat`,
+and consumes completed `lk.transcription` streams. Both workers support these
+channels. No identity retargeting is needed.
+
+Assistant turns contain `agentIdentity`, `agent` (`legacy`, `v2`, or `unknown`),
+and `attribution`. Handoff markers have timestamps and
+`evidence: "observed-participant-replacement"`: v2 attribution is **inferred** from
+the initial legacy participant departing and a replacement agent speaking. Joining
+alone does not prove a successful handoff. The protocol's
+`superagent.voice.handoff` READY packet is directed to the old worker and is not
+observable by the caller. An unusual worker restart can resemble replacement;
+consult server traces for authoritative confirmation. The legacy service must have
+its existing `NEW_VOICE_HANDOFF_ENABLED` deployment flag enabled for handoff.
+
+On hang-up, the client disconnects and makes one best-effort authenticated read of
+`/v1/admin/voice-sessions/by-room/{roomName}`. `finalTranscript`, if present, is that
+Spring snapshot, not proof that asynchronous call-ended persistence has finished.
+Unavailable Spring evidence is logged; the live, attributed transcript is retained.
+Tokens and raw HTTP response/error bodies are never included in results.
+
+### Manual DEV smoke call (not run by automated tests)
+
+After `npm ci && npm run build`, set the four configuration variables above in
+your shell to the approved DEV values. From this checkout, run:
+
+```sh
+node --input-type=module <<'JS'
+import { VoiceCallManager } from './dist/voice/call-manager.js';
+import { loadVoiceConfig } from './dist/voice/voice-tools.js';
+const calls = new VoiceCallManager(loadVoiceConfig());
+try {
+  const call = await calls.start('manual DEV smoke');
+  console.log(JSON.stringify(call, null, 2));
+  if (call.status !== 'blocked') {
+    console.log(JSON.stringify(await calls.send(call.callId, 'I would like to prepare a residential lease.'), null, 2));
+    console.log(JSON.stringify(await calls.hangUp(call.callId, 'fail',
+      'Manual review of reply and observed handoff', 'Unassessed smoke call; inspect transcript'), null, 2));
+  }
+} finally {
+  await calls.close();
+  const { dispose } = await import('@livekit/rtc-node');
+  dispose();
+}
+JS
+```
+
+The smoke command deliberately records `fail` pending human assessment. An initial
+legacy transfer announcement may complete the send before v2 speaks; use
+`voice_call_transcript` during an interactive MCP call to observe the later handoff.
+The command can create normal call/business records through the existing agents;
+run only against an approved QA user. Tests use mocked HTTP and LiveKit exclusively.

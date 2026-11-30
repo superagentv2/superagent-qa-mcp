@@ -1,0 +1,267 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { EventEmitter } from "node:events";
+import { VoiceCallManager } from "../dist/voice/call-manager.js";
+import { NodeVoiceClient } from "../dist/voice/livekit-client.js";
+import { registerVoiceTools } from "../dist/voice/voice-tools.js";
+
+const config = { backendUrl: "https://spring.invalid/api", apiKey: "secret-test-key", userId: "qa-user", timeZone: "Africa/Tunis" };
+const turn = (identity, text) => ({ type: "text", identity, text, at: new Date().toISOString() });
+const tick = () => new Promise(resolve => setImmediate(resolve));
+function fixture(options = {}) {
+  const requests = [];
+  let emit;
+  let disconnected = 0;
+  const client = {
+    async connect() {
+      emit({ type: "participant", identity: "legacy", connected: true });
+      emit(turn("legacy", "Hello"));
+      emit({ type: "idle", identity: "legacy" });
+    },
+    async sendText(text) {
+      if (options.send) return options.send(emit, text);
+      emit(turn("legacy", "Reply"));
+      emit({ type: "idle", identity: "legacy" });
+    },
+    async disconnect() { disconnected++; emit({ type: "disconnect" }); },
+  };
+  const request = async (url, init) => {
+    requests.push({ url, ...init });
+    if (url.endsWith("/token")) {
+      if (options.tokenError) return new Response("secret backend detail", { status: 401 });
+      return Response.json({ token: "secret-livekit-token", url: "wss://rtc.invalid", roomName: "room-123" });
+    }
+    if (options.finalError) return new Response("Forbidden", { status: 403 });
+    return Response.json({ transcript: "Persisted transcript" });
+  };
+  const calls = new VoiceCallManager(options.config ?? config, async cb => { emit = cb; return client; }, request);
+  return { calls, requests, client, emit: event => emit(event), disconnected: () => disconnected };
+}
+
+test("ordinary call uses API key and only the web payload; result preserves transcript and caller verdict", async () => {
+  const f = fixture();
+  const started = await f.calls.start("lease smoke");
+  assert.equal(started.greeting, "Hello");
+  assert.deepEqual(JSON.parse(f.requests[0].body), { userId: "qa-user", participantName: "User", timeZone: "Africa/Tunis" });
+  assert.equal(f.requests[0].headers["X-API-Key"], config.apiKey);
+  assert.equal(f.requests[0].headers.Authorization, undefined);
+  const response = await f.calls.send(started.callId, "I need a lease");
+  assert.equal(response.reply, "Reply");
+  const result = await f.calls.hangUp(started.callId, "pass", "reply", "received");
+  assert.equal(result.status, "pass");
+  assert.equal(result.finalTranscript, "Persisted transcript");
+  assert.equal(result.expected, "reply");
+  assert.equal(result.actual, "received");
+  assert.ok(result.startedAt && result.endedAt);
+  assert.deepEqual(result.transcript.map(t => t.role), ["assistant", "user", "assistant"]);
+  assert.equal(result.transcript[0].agent, "legacy");
+  assert.equal(f.disconnected(), 1);
+  assert.equal(f.requests[1].url, "https://spring.invalid/api/v1/admin/voice-sessions/by-room/room-123");
+  assert.deepEqual(await f.calls.hangUp(started.callId, "fail"), result);
+  assert.doesNotMatch(JSON.stringify(result), /secret-test-key|secret-livekit-token/);
+});
+
+test("caller stays in same room through handoff; replacement turns have identity and inferred v2 marker", async () => {
+  const f = fixture({ send: async emit => {
+    emit({ type: "participant", identity: "v2", connected: true });
+    emit({ type: "participant", identity: "legacy", connected: false });
+    emit(turn("v2", "Let us prepare your lease"));
+    emit({ type: "idle", identity: "v2" });
+  } });
+  const start = await f.calls.start();
+  const reply = await f.calls.send(start.callId, "Please prepare a lease");
+  assert.equal(reply.turns[0].agent, "v2");
+  assert.equal(reply.turns[0].agentIdentity, "v2");
+  assert.deepEqual(reply.handoffs.map(h => [h.from, h.to, h.evidence]), [["legacy", "v2", "observed-participant-replacement"]]);
+  assert.ok(reply.handoffs[0].at);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.disconnected(), 0);
+  await f.calls.hangUp(start.callId, "pass");
+});
+
+test("joining v2 candidate alone does not claim a successful handoff", async () => {
+  const f = fixture();
+  const { callId } = await f.calls.start();
+  f.emit({ type: "participant", identity: "candidate", connected: true });
+  f.emit({ type: "participant", identity: "candidate", connected: false });
+  const transcript = f.calls.transcript(callId);
+  assert.deepEqual(transcript.handoffs, []);
+  assert.equal(transcript.transcript[0].agent, "legacy");
+  transcript.transcript.length = 0;
+  assert.equal(f.calls.transcript(callId).transcript.length, 1);
+  await f.calls.close();
+});
+
+test("send waits for complete text AND idle, not first sentence or unrelated participant idle", async () => {
+  const f = fixture({ send: async emit => { emit(turn("legacy", "First sentence")); } });
+  const { callId } = await f.calls.start();
+  let resolved = false;
+  const reply = f.calls.send(callId, "Hello").then(value => { resolved = true; return value; });
+  await tick();
+  assert.equal(resolved, false);
+  f.emit({ type: "idle", identity: "candidate" });
+  await tick();
+  assert.equal(resolved, false);
+  f.emit(turn("legacy", "Second sentence"));
+  f.emit({ type: "idle", identity: "legacy" });
+  assert.equal((await reply).reply, "First sentence\nSecond sentence");
+  await f.calls.close();
+});
+
+test("cancellation and disconnect are blocked and cannot be changed into pass", async () => {
+  for (const mode of ["cancel", "disconnect", "error"]) {
+    const f = fixture({ send: async () => {} });
+    const { callId } = await f.calls.start();
+    const controller = new AbortController();
+    const pending = f.calls.send(callId, "Hello", controller.signal);
+    await tick();
+    if (mode === "cancel") controller.abort();
+    else f.emit(mode === "disconnect" ? { type: "disconnect" } : { type: "error", message: "Agent audio subscription failed" });
+    const result = await pending;
+    assert.equal(result.status, "blocked");
+    assert.ok(result.blockedReason);
+    assert.equal((await f.calls.hangUp(callId, "pass")).status, "blocked");
+    assert.equal(f.disconnected(), 1);
+  }
+});
+
+test("config/auth failure is blocked and redacts server body; optional Spring evidence failure retains live evidence", async () => {
+  const noConfig = fixture({ config: { ...config, apiKey: "" } });
+  assert.equal((await noConfig.calls.start()).status, "blocked");
+  assert.equal(noConfig.requests.length, 0);
+  const unauth = fixture({ tokenError: true });
+  const result = await unauth.calls.start();
+  assert.equal(result.status, "blocked");
+  assert.match(result.blockedReason, /HTTP 401/);
+  assert.doesNotMatch(JSON.stringify(result), /secret backend detail/);
+  const optional = fixture({ finalError: true });
+  const { callId } = await optional.calls.start();
+  const ended = await optional.calls.hangUp(callId, "fail");
+  assert.equal(ended.status, "fail");
+  assert.ok(ended.logs.some(log => log.level === "warn"));
+});
+
+test("one operation per call; call IDs are scoped to manager; close cleans active call", async () => {
+  const f = fixture({ send: async () => {} });
+  const { callId } = await f.calls.start();
+  await assert.rejects(f.calls.start(), /Hang up/);
+  assert.throws(() => fixture().calls.transcript(callId), /Unknown callId/);
+  const pending = f.calls.send(callId, "one");
+  await assert.rejects(f.calls.send(callId, "two"), /in progress/);
+  await f.calls.close();
+  assert.equal((await pending).status, "blocked");
+});
+
+class FakeRoom extends EventEmitter {
+  remoteParticipants = new Map();
+  handlers = new Map();
+  localParticipant = { sendText: async (...args) => { this.sent = args; } };
+  registerTextStreamHandler(topic, handler) { this.handlers.set(topic, handler); }
+  async connect(...args) { this.connectedWith = args; }
+  async disconnect() { this.emit("disconnected", 0); }
+}
+const audio = () => ({ kind: 1, setSubscribed(value) { this.subscribed = value; } });
+const agent = (identity, publication = audio()) => ({ identity, kind: 4, attributes: { "lk.agent.state": "listening" }, trackPublications: new Map([["audio", publication]]) });
+
+test("Node adapter subscribes existing/new agent audio only, never publishes mic, and broadcasts lk.chat", async () => {
+  const room = new FakeRoom();
+  const old = agent("legacy");
+  room.remoteParticipants.set(old.identity, old);
+  const events = [];
+  const client = new NodeVoiceClient(room, event => events.push(event), 1, 4);
+  await client.connect("wss://rtc.invalid", "token");
+  assert.deepEqual(room.connectedWith[2], { autoSubscribe: false, dynacast: false });
+  assert.equal(old.trackPublications.get("audio").subscribed, true);
+  const next = agent("v2");
+  room.emit("participantConnected", next);
+  const laterAudio = audio();
+  room.emit("trackPublished", laterAudio, next);
+  assert.equal(laterAudio.subscribed, true);
+  assert.equal(next.trackPublications.get("audio").subscribed, true);
+  const camera = { ...audio(), kind: 2 };
+  room.emit("trackPublished", camera, next);
+  assert.equal(camera.subscribed, undefined);
+  await client.sendText("Hello");
+  assert.deepEqual(room.sent, ["Hello", { topic: "lk.chat" }]);
+  await client.disconnect();
+  assert.equal(room.eventNames().length, 0);
+});
+
+test("Node adapter ignores caller transcription, deduplicates streams, and waits for stream close before idle", async () => {
+  const room = new FakeRoom();
+  const old = agent("legacy");
+  room.remoteParticipants.set(old.identity, old);
+  const events = [];
+  const client = new NodeVoiceClient(room, event => events.push(event), 1, 4);
+  await client.connect("url", "token");
+  events.length = 0;
+  let complete;
+  let closed = 0;
+  const reader = { info: { streamId: "s1", timestamp: Date.now() },
+    readAll: () => new Promise(resolve => { complete = resolve; }), close: async () => { closed++; } };
+  const handler = room.handlers.get("lk.transcription");
+  handler(reader, { identity: "qa-user" });
+  assert.equal(closed, 1);
+  handler(reader, { identity: "legacy" });
+  handler(reader, { identity: "legacy" });
+  assert.equal(closed, 2);
+  room.emit("participantAttributesChanged", { "lk.agent.state": "listening" }, old);
+  assert.deepEqual(events, []);
+  complete("Complete reply");
+  await tick();
+  assert.deepEqual(events.map(e => e.type), ["text", "idle"]);
+  assert.equal(events[0].text, "Complete reply");
+  await client.disconnect();
+});
+
+test("tool surface has only requested inputs and cleanup on MCP close", async () => {
+  const registered = new Map();
+  const server = { server: {}, tool: (name, description, schema, callback) => registered.set(name, { schema, callback }) };
+  const f = fixture();
+  registerVoiceTools(server, f.calls);
+  assert.deepEqual([...registered.keys()], ["voice_call_start", "voice_call_send_text", "voice_call_transcript", "voice_call_hang_up"]);
+  assert.deepEqual(Object.keys(registered.get("voice_call_start").schema), ["scenario"]);
+  assert.deepEqual(Object.keys(registered.get("voice_call_send_text").schema), ["callId", "text"]);
+  const result = await registered.get("voice_call_start").callback({}, { signal: new AbortController().signal });
+  assert.ok(JSON.parse(result.content[0].text).callId);
+  server.server.onclose();
+  await tick();
+  assert.equal(f.disconnected(), 1);
+});
+
+test("a connection completing after cancellation is immediately disconnected", async () => {
+  const room = new FakeRoom();
+  let connected;
+  let disconnects = 0;
+  room.connect = () => new Promise(resolve => { connected = resolve; });
+  room.disconnect = async () => { disconnects++; };
+  const client = new NodeVoiceClient(room, () => {}, 1, 4);
+  const joining = client.connect("url", "token");
+  await client.disconnect();
+  connected();
+  await assert.rejects(joining, /cancelled/);
+  assert.equal(disconnects, 2);
+});
+
+test("MCP close during token request prevents any later room connection", async () => {
+  let tokenReady;
+  let factories = 0;
+  const request = () => new Promise(resolve => { tokenReady = resolve; });
+  const calls = new VoiceCallManager(config, async () => { factories++; throw new Error("Must not create RTC"); }, request);
+  const pending = calls.start();
+  await calls.close();
+  tokenReady(Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }));
+  const result = await pending;
+  assert.equal(result.status, "blocked");
+  assert.equal(factories, 0);
+});
+
+test("MCP close and pending-send cleanup disconnect only once", async () => {
+  const f = fixture({ send: async () => {} });
+  const { callId } = await f.calls.start();
+  const pending = f.calls.send(callId, "waiting");
+  await tick();
+  await f.calls.close();
+  await pending;
+  assert.equal(f.disconnected(), 1);
+});
