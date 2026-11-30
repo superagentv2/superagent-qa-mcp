@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "superagent_qa": {
+      "type": "http",
+      "url": "https://back-aws-dev.superagent.estate:19814/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_TOKEN}"
+      }
+    }
+  }
+}

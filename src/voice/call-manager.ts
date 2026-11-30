@@ -1,0 +1,218 @@
+import { randomUUID } from "node:crypto";
+import type { Environment } from "../config.js";
+import { createNodeVoiceClient } from "./livekit-client.js";
+import { VoiceSpringClient } from "./spring-client.js";
+import type { VoiceCallResult, VoiceClient, VoiceClientFactory, VoiceConfig, VoiceEvent, VoiceTurn } from "./types.js";
+
+type Call = {
+  result: VoiceCallResult;
+  spring: VoiceSpringClient;
+  client?: VoiceClient;
+  active: boolean;
+  busy: boolean;
+  initialAgent?: string;
+  replacements: Set<string>;
+  remoteEnded?: boolean;
+  finalized?: boolean;
+  departed: Set<string>;
+  idle: Set<string>;
+  listeners: Set<() => void>;
+  disconnecting?: Promise<void>;
+};
+const now = () => new Date().toISOString();
+
+export class VoiceCallManager {
+  private calls = new Map<string, Call>();
+  constructor(private config: VoiceConfig | ((environment: Environment) => VoiceConfig),
+    private factory: VoiceClientFactory = createNodeVoiceClient, private request: typeof fetch = fetch) {}
+
+  private log(call: Call, message: string, level = "info", source = "qa-client") {
+    call.result.logs.push({ source, level, message, at: now() });
+  }
+  private notify(call: Call) { for (const listener of call.listeners) listener(); }
+  private blocked(call: Call, reason: string) {
+    call.result.blockedReason ??= reason;
+    call.result.status = "blocked";
+    this.log(call, reason, "error");
+    this.notify(call);
+  }
+  private handoff(call: Call, identity: string, at: string) {
+    if (!call.initialAgent || !call.departed.has(call.initialAgent) ||
+      !call.replacements.has(identity) || !call.result.transcript.some(turn => turn.agentIdentity === identity) ||
+      call.result.handoffs.some(item => item.to === identity)) return;
+    call.result.handoffs.push({ at, from: call.initialAgent, to: identity,
+      agent: "v2", evidence: "observed-participant-replacement" });
+    this.log(call, `Handoff to v2 inferred from legacy departure and replacement speech (${identity})`, "info", "livekit");
+  }
+  private event(call: Call, event: VoiceEvent) {
+    if (!call.active) return;
+    if (event.type === "participant") {
+      if (event.connected) {
+        call.initialAgent ??= event.identity;
+        if (event.identity !== call.initialAgent) call.replacements.add(event.identity);
+      } else {
+        call.departed.add(event.identity);
+        call.idle.delete(event.identity);
+        if (event.identity === call.initialAgent) {
+          for (const identity of call.replacements) this.handoff(call, identity, now());
+        }
+      }
+      this.log(call, `Agent ${event.identity} ${event.connected ? "joined" : "left"}`, "info", "livekit");
+    } else if (event.type === "text") {
+      const initial = event.identity === call.initialAgent;
+      const replacement = call.replacements.has(event.identity);
+      call.result.transcript.push({ role: "assistant", text: event.text, at: event.at,
+        agentIdentity: event.identity, agent: initial ? "legacy" : replacement ? "v2" : "unknown",
+        attribution: initial ? "ordinary-call-route" : replacement ? "observed-participant-replacement" : "unconfirmed" });
+      if (replacement) this.handoff(call, event.identity, event.at);
+      call.idle.delete(event.identity);
+    } else if (event.type === "idle") call.idle.add(event.identity);
+    else if (event.type === "disconnect") {
+      if (call.result.transcript.some(turn => turn.role === "assistant")) {
+        call.remoteEnded = true;
+        if (!call.result.blockedReason) call.result.status = "ended";
+        call.active = false;
+        call.result.endedAt ||= now();
+        call.disconnecting = Promise.resolve();
+        this.log(call, "LiveKit call ended remotely after assistant speech", "info", "livekit");
+      } else this.blocked(call, "LiveKit disconnected before hang-up");
+    }
+    else this.blocked(call, event.message);
+    this.notify(call);
+  }
+  private wait(call: Call, ready: () => boolean, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const cleanup = () => { call.listeners.delete(check); signal?.removeEventListener("abort", check); };
+      const check = () => {
+        const reason = signal?.aborted ? "Voice operation cancelled" : call.result.blockedReason;
+        if (reason) { cleanup(); reject(new Error(reason)); }
+        else if (call.remoteEnded || ready()) { cleanup(); resolve(); }
+        else if (!call.active) { cleanup(); reject(new Error("Call ended")); }
+      };
+      call.listeners.add(check);
+      signal?.addEventListener("abort", check, { once: true });
+      check();
+    });
+  }
+  private get(callId: string) {
+    const call = this.calls.get(callId);
+    if (!call) throw new Error("Unknown callId in this MCP session");
+    return call;
+  }
+  private disconnect(call: Call): Promise<void> {
+    if (call.disconnecting) return call.disconnecting;
+    call.active = false;
+    this.notify(call);
+    call.disconnecting = (async () => {
+      try { await call.client?.disconnect(); }
+      catch { this.blocked(call, "LiveKit disconnect failed; room cleanup could not be confirmed"); }
+      call.result.endedAt ||= now();
+    })();
+    return call.disconnecting;
+  }
+
+  async start(scenario?: string, signal?: AbortSignal, environment: Environment = "DEV") {
+    if ([...this.calls.values()].some(call => call.active)) throw new Error("Hang up the active call before starting another");
+    // Snapshot settings and the Spring client for this call's entire lifetime.
+    const config = { ...(typeof this.config === "function" ? this.config(environment)
+      : environment === "DEV" ? this.config : { backendUrl: "", apiKey: "", userId: "", timeZone: this.config.timeZone }) };
+    const missing = ([['backendUrl', 'QA_VOICE_BACKEND_URL'], ['apiKey', 'QA_VOICE_API_KEY'],
+      ['userId', 'QA_VOICE_USER_ID']] as const)
+      .filter(([key]) => !config[key]?.trim()).map(([, name]) => `${name}_${environment}`);
+    const configProblem = missing.length ? `${environment} voice client is not configured: set ${missing.join(", ")}` : undefined;
+    const call: Call = { spring: new VoiceSpringClient(config, this.request), active: true, busy: true, departed: new Set(), replacements: new Set(), idle: new Set(), listeners: new Set(),
+      result: { callId: randomUUID(), environment, roomName: "", status: "blocked", transcript: [], logs: [], handoffs: [], startedAt: now(), endedAt: "" } };
+    this.calls.set(call.result.callId, call);
+    if (scenario) this.log(call, `Scenario: ${scenario}`);
+    let failureCategory = "configuration_invalid";
+    try {
+      if (configProblem) throw new Error(configProblem);
+      const backend = new URL(config.backendUrl);
+      if (!["https:", "http:"].includes(backend.protocol) || backend.username || backend.password) throw new Error("Invalid backend URL");
+      signal?.throwIfAborted();
+      failureCategory = "token_request_failed";
+      const token = await call.spring.token(signal);
+      call.result.roomName = token.roomName;
+      if (!call.active) throw new Error("Call ended during token request");
+      failureCategory = "livekit_connect_failed";
+      call.client = await this.factory(event => this.event(call, event));
+      if (!call.active) { await call.client.disconnect(); throw new Error("Call ended during client creation"); }
+      // RTC has its own connection timeout. No QA call duration or response timer is added.
+      const cancel = () => { this.blocked(call, "Voice operation cancelled"); void this.disconnect(call); };
+      signal?.addEventListener("abort", cancel, { once: true });
+      try {
+        signal?.throwIfAborted();
+        await call.client.connect(token.url, token.token);
+        failureCategory = "agent_not_ready";
+        await this.wait(call, () => call.idle.size > 0, signal);
+      } finally { signal?.removeEventListener("abort", cancel); }
+      this.log(call, "Caller connected; agent ready; no microphone published");
+      return { callId: call.result.callId, environment: call.result.environment, roomName: call.result.roomName,
+        greeting: call.result.transcript.filter(turn => turn.role === "assistant").map(turn => turn.text).join("\n") || undefined };
+    } catch (error) {
+      if (signal?.aborted || !call.active && !call.remoteEnded) failureCategory = "cancelled";
+      this.log(call, `Voice call start failed: ${failureCategory}`, "error");
+      const safe = configProblem ?? (error instanceof Error && /^(Spring POST \/v1\/livekit\/token returned HTTP \d{3}|Spring returned an invalid LiveKit token response)$/.test(error.message)
+        ? error.message : `Voice call start failed: ${failureCategory}`);
+      this.blocked(call, safe);
+      await this.disconnect(call);
+      return structuredClone(call.result);
+    } finally { call.busy = false; }
+  }
+  async send(callId: string, text: string, signal?: AbortSignal) {
+    const call = this.get(callId);
+    if (!call.active) return structuredClone(call.result);
+    if (call.result.blockedReason) { await this.disconnect(call); return structuredClone(call.result); }
+    if (call.busy) throw new Error("Another operation is in progress for this call");
+    if (!text.trim()) throw new Error("Text must not be blank");
+    call.busy = true;
+    const offset = call.result.transcript.length;
+    const replies = () => call.result.transcript.slice(offset).filter(turn => turn.role === "assistant");
+    const response = () => ({ callId, environment: call.result.environment, roomName: call.result.roomName, reply: replies().map(turn => turn.text).join("\n"),
+      turns: structuredClone(replies()), handoffs: structuredClone(call.result.handoffs) });
+    try {
+      signal?.throwIfAborted();
+      call.idle.clear();
+      call.result.transcript.push({ role: "user", text, at: now() });
+      await call.client!.sendText(text);
+      await this.wait(call, () => replies().some(turn => call.idle.has(turn.agentIdentity!)), signal);
+      return response();
+    } catch {
+      if (call.remoteEnded && !call.result.blockedReason && !signal?.aborted) return response();
+      this.blocked(call, "Voice reply failed, was cancelled, or the call ended before completion");
+      await this.disconnect(call);
+      return structuredClone(call.result);
+    } finally { call.busy = false; }
+  }
+  transcript(callId: string) {
+    const call = this.get(callId);
+    return structuredClone({ callId, environment: call.result.environment, roomName: call.result.roomName, active: call.active,
+      transcript: call.result.transcript, handoffs: call.result.handoffs, logs: call.result.logs,
+      blockedReason: call.result.blockedReason });
+  }
+  async hangUp(callId: string, status: "pass" | "fail", expected?: string, actual?: string, signal?: AbortSignal): Promise<VoiceCallResult> {
+    const call = this.get(callId);
+    if (call.finalized || call.result.endedAt && !call.remoteEnded) return structuredClone(call.result);
+    if (call.busy && !call.remoteEnded) this.blocked(call, "Call hung up while an operation was incomplete");
+    if (!call.result.transcript.some(turn => turn.role === "assistant")) this.blocked(call, "No assistant transcript captured");
+    call.result.status = call.result.blockedReason ? "blocked" : status;
+    call.result.expected = expected;
+    call.result.actual = actual;
+    await this.disconnect(call);
+    if (call.result.roomName) {
+      try {
+        call.result.finalTranscript = await call.spring.finalTranscript(call.result.roomName, signal);
+        this.log(call, call.result.finalTranscript ? "Spring transcript snapshot fetched after disconnect; final persistence is asynchronous"
+          : "Spring final transcript not yet available", call.result.finalTranscript ? "info" : "warn", "spring");
+      } catch { this.log(call, "Spring final transcript unavailable; live transcript retained", "warn", "spring"); }
+    }
+    call.finalized = true;
+    return structuredClone(call.result);
+  }
+  async close() {
+    await Promise.all([...this.calls.values()].filter(call => call.active).map(async call => {
+      this.blocked(call, "MCP session closed");
+      await this.disconnect(call);
+    }));
+  }
+}

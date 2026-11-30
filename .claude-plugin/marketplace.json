@@ -1,0 +1,12 @@
+{
+  "name": "superagent",
+  "owner": {
+    "name": "SuperAgent"
+  },
+  "plugins": [
+    {
+      "name": "superagent-qa",
+      "source": "./"
+    }
+  ]
+}

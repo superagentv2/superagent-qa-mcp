@@ -14,11 +14,14 @@ import { errorMessage, logEvent, redactUrl, responseByteLength, withLogContext }
 import { QaRunnerClient } from "./qa-client.js";
 import { registerEvidenceTools } from "./evidence.js";
 import { registerTemplatePromotionTools } from "./template-promotion.js";
+import { registerTextTools, TextConversationRuns } from "./qa-run/text-tools.js";
+import { registerVoiceTools } from "./voice/voice-tools.js";
 
 const config = loadConfig();
 const qa = new QaRunnerClient(config);
+const textRuns = new TextConversationRuns(config);
 
-function createQaMcpServer() {
+function createQaMcpServer(sessionId = randomUUID()) {
 const server = new McpServer({
   name: "superagent-qa-mcp",
   version: "0.1.0",
@@ -66,6 +69,8 @@ const originalTool = server.tool.bind(server) as (...args: any[]) => unknown;
 
 registerEvidenceTools(server);
 registerTemplatePromotionTools(server);
+registerTextTools(server, textRuns, sessionId);
+registerVoiceTools(server);
 
 const boolDefault = (value: boolean) => z.boolean().default(value);
 const intDefault = (value: number, min = 1, max = 500) =>
@@ -1006,8 +1011,9 @@ async function startHttp() {
     try {
       let transport = sessionId ? transports[sessionId] : undefined;
       if (!transport && !sessionId && isInitializeRequest(req.body)) {
+        const newSessionId = randomUUID();
         transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => randomUUID(),
+          sessionIdGenerator: () => newSessionId,
           onsessioninitialized: (newSessionId) => {
             transports[newSessionId] = transport as StreamableHTTPServerTransport;
           },
@@ -1016,7 +1022,7 @@ async function startHttp() {
           const closedSessionId = transport?.sessionId;
           if (closedSessionId) delete transports[closedSessionId];
         };
-        const server = createQaMcpServer();
+        const server = createQaMcpServer(newSessionId);
         await server.connect(transport);
       }
 

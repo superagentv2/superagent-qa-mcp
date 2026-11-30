@@ -11,7 +11,11 @@
         "PROMOTION_DEV_DATABASE_URL",
         "PROMOTION_STAGING_BACKEND_TOKEN",
         "PROMOTION_STAGING_DATABASE_URL",
-        "QA_RUNNER_TOKEN"
+        "QA_RUNNER_TOKEN",
+        "QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV",
+        "QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING",
+        "QA_VOICE_API_KEY_DEV",
+        "QA_VOICE_API_KEY_STAGING"
       ],
       "public_names": [
         "EVIDENCE_DEV_BACKEND_URL",
@@ -24,7 +28,14 @@
         "PYTHONDONTWRITEBYTECODE",
         "QA_DATABASE_CA_CERT_B64",
         "QA_DATABASE_TLS_VERIFY_FULL",
-        "QA_RUNNER_URL"
+        "QA_RUNNER_URL",
+        "QA_TEXT_ASSISTANT_BASE_URL_DEV",
+        "QA_TEXT_ASSISTANT_BASE_URL_STAGING",
+        "QA_VOICE_BACKEND_URL_DEV",
+        "QA_VOICE_BACKEND_URL_STAGING",
+        "QA_VOICE_TIME_ZONE",
+        "QA_VOICE_USER_ID_DEV",
+        "QA_VOICE_USER_ID_STAGING"
       ],
       "required_secret_names": [
         "EVIDENCE_DEV_BACKEND_TOKEN",
@@ -41,7 +52,9 @@
         "QA_DATABASE_CA_CERT_B64": "",
         "HOME": "/tmp",
         "QA_DATABASE_TLS_VERIFY_FULL": "true",
-        "PYTHONDONTWRITEBYTECODE": "1"
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "QA_TEXT_ASSISTANT_BASE_URL_DEV": "http://django-backend:8000",
+        "QA_VOICE_BACKEND_URL_DEV": "http://backend:8080/api"
       }
     }
   }
