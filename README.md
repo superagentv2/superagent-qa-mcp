@@ -18,8 +18,10 @@ QA_RUNNER_URL=http://localhost:8090
 QA_RUNNER_TOKEN=
 QA_TEXT_ASSISTANT_BASE_URL_DEV=
 QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV=
+QA_TEXT_CONNECTION_ID_DEV=
 QA_TEXT_ASSISTANT_BASE_URL_STAGING=
 QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING=
+QA_TEXT_CONNECTION_ID_STAGING=
 MCP_TRANSPORT=stdio
 MCP_HOST=127.0.0.1
 MCP_PORT=3009
@@ -554,6 +556,7 @@ fallback.
 | --- | --- | --- |
 | Django service root | `QA_TEXT_ASSISTANT_BASE_URL_DEV` | `QA_TEXT_ASSISTANT_BASE_URL_STAGING` |
 | Django service bearer token | `QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV` | `QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING` |
+| WhatsApp connection UUID | `QA_TEXT_CONNECTION_ID_DEV` | `QA_TEXT_CONNECTION_ID_STAGING` |
 | Spring API base | `QA_VOICE_BACKEND_URL_DEV` | `QA_VOICE_BACKEND_URL_STAGING` |
 | Spring API key | `QA_VOICE_API_KEY_DEV` | `QA_VOICE_API_KEY_STAGING` |
 | Voice caller user ID | `QA_VOICE_USER_ID_DEV` | `QA_VOICE_USER_ID_STAGING` |
@@ -574,12 +577,21 @@ probe connectivity or validate credentials.
 - `text_conversation_transcript({runId})` returns the identity plus `transcript: [{role, text, at}]`.
 - `text_conversation_end({runId})` deletes the Django conversation and returns `{runId, environment, state, transcript, logs, blockedReason?}`. Repeating end returns the original result.
 
+`conversationId` is the configured WhatsApp connection UUID, which Spring uses to
+resolve its owner for document tools. Missing or invalid `QA_TEXT_CONNECTION_ID_DEV`
+or `QA_TEXT_CONNECTION_ID_STAGING` blocks start; `QA_TEXT_CONNECTION_ID` is a DEV-only
+fallback. Only one open run may use a connection in this server process, across MCP
+sessions. A second start is blocked with the owning run ID; end that run first.
+End or MCP session closure uses DELETE to reset Django's conversation state and
+releases the connection after cleanup finishes, including when cleanup fails.
+
 The adapter uses bearer-authenticated `POST /internal/text-assistant/respond/`
 and `DELETE /internal/text-assistant/conversations/{id}/`. It tests Django AI
 behavior directly; it does not test WhatsApp routing, archival, or delivery.
 Runs live only in server-process memory. Session closure cleans up unfinished
 conversations and evicts that session's runs; restarting the MCP loses their handles.
-No custom time limit or retry is imposed. Missing/invalid configuration, transport
+No custom time limit is imposed. DELETE retries once on a transport error, never
+on an HTTP failure. Missing/invalid configuration, transport
 errors, invalid responses, and unsuccessful HTTP responses return `blocked` with
 a short `blockedReason`. End returns `ended` after successful cleanup, or `blocked`
 when a failure occurred; repeated end returns the same result.
@@ -587,8 +599,9 @@ when a failure occurred; repeated end returns the same result.
 End results contain the captured transcript once and the latest 20 log entries.
 Each log has `source`, `level`, `message`, and `at`; messages are single lines capped
 at 500 characters, including an `…[truncated N chars]` marker when needed. Django
-trace events contribute only kind/name and timestamp, never nested event data,
-prompts, or tool results. The same log limits apply to voice and to any send or
+trace events contribute one summary with kind/name, timestamp, and available HTTP
+status, endpoint/path, tool name, error/message, and result/body summary. Raw prompts
+and tool definitions are excluded. The same log limits apply to voice and to any send or
 transcript response that includes logs. Transcript turns remain intact.
 
 ## Ordinary voice calls (legacy → v2)
