@@ -182,4 +182,19 @@ jobs:
         QA_RUNNER_TOKEN: ${{ contains(fromJSON(vars.AWS_DEV_RUNTIME_SECRET_NAMES || '[]'), 'QA_RUNNER_TOKEN') &&
           secrets.QA_RUNNER_TOKEN || '' }}
         QA_RUNNER_URL: ${{ vars.QA_RUNNER_URL }}
+        QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV: ${{ contains(fromJSON(vars.AWS_DEV_RUNTIME_SECRET_NAMES || '[]'), 'QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV')
+          && secrets.QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV || '' }}
+        QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING: ${{ contains(fromJSON(vars.AWS_DEV_RUNTIME_SECRET_NAMES || '[]'), 'QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING')
+          && secrets.QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING || '' }}
+        QA_VOICE_API_KEY_DEV: ${{ contains(fromJSON(vars.AWS_DEV_RUNTIME_SECRET_NAMES || '[]'), 'QA_VOICE_API_KEY_DEV')
+          && secrets.QA_VOICE_API_KEY_DEV || '' }}
+        QA_VOICE_API_KEY_STAGING: ${{ contains(fromJSON(vars.AWS_DEV_RUNTIME_SECRET_NAMES || '[]'), 'QA_VOICE_API_KEY_STAGING')
+          && secrets.QA_VOICE_API_KEY_STAGING || '' }}
+        QA_TEXT_ASSISTANT_BASE_URL_DEV: ${{ vars.QA_TEXT_ASSISTANT_BASE_URL_DEV }}
+        QA_TEXT_ASSISTANT_BASE_URL_STAGING: ${{ vars.QA_TEXT_ASSISTANT_BASE_URL_STAGING }}
+        QA_VOICE_BACKEND_URL_DEV: ${{ vars.QA_VOICE_BACKEND_URL_DEV }}
+        QA_VOICE_BACKEND_URL_STAGING: ${{ vars.QA_VOICE_BACKEND_URL_STAGING }}
+        QA_VOICE_USER_ID_DEV: ${{ vars.QA_VOICE_USER_ID_DEV }}
+        QA_VOICE_USER_ID_STAGING: ${{ vars.QA_VOICE_USER_ID_STAGING }}
+        QA_VOICE_TIME_ZONE: ${{ vars.QA_VOICE_TIME_ZONE }}
       run: python3 .delivery/pipeline.py deploy .delivery/project.json
