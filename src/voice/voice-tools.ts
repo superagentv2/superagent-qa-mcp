@@ -5,19 +5,19 @@ import { loadVoiceConfig } from "../config.js";
 export { loadVoiceConfig } from "../config.js";
 
 const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }],
-  ...(value && typeof value === "object" && "status" in value && value.status === "blocked" ? { isError: true } : {}) });
+  ...(value && typeof value === "object" && (("status" in value && value.status === "blocked") || ("state" in value && value.state === "blocked")) ? { isError: true } : {}) });
 
 export function registerVoiceTools(server: McpServer, calls = new VoiceCallManager(loadVoiceConfig)) {
-  server.tool("voice_call_start", "Start an ordinary voice call as the configured QA user in DEV (default) or STAGING (production data). Waits for agent readiness. No microphone; follows legacy-to-v2 handoff in the same room.",
+  server.tool("voice_call_start", "Start a voice interaction in DEV (default) or STAGING (production data). Wait for agent readiness; send typed input without a microphone.",
     { scenario: z.string().optional(), environment: z.enum(["DEV", "STAGING"]).default("DEV") },
     async ({ scenario, environment }, extra) => json(await calls.start(scenario, extra.signal, environment)));
-  server.tool("voice_call_send_text", "Speak by typed text and wait for the assistant transcript and listening state. No additional response time limit; cancel or hang up to stop waiting.",
+  server.tool("voice_call_send_text", "Send typed input and wait for completed assistant speech. Cancel or hang up to stop waiting.",
     { callId: z.string(), text: z.string().trim().min(1) }, async ({ callId, text }, extra) => json(await calls.send(callId, text, extra.signal)));
-  server.tool("voice_call_transcript", "Read captured turns with agent identity, attribution, and timestamped observed handoffs.",
+  server.tool("voice_call_transcript", "Read captured turns, agent attribution, handoffs, and recent logs.",
     { callId: z.string() }, async ({ callId }) => json(calls.transcript(callId)));
-  server.tool("voice_call_hang_up", "Disconnect and return VoiceCallResult. Caller supplies pass/fail; transport or evidence failures remain blocked. Spring transcript is best effort.",
-    { callId: z.string(), status: z.enum(["pass", "fail"]), expected: z.string().optional(), actual: z.string().optional() },
-    async ({ callId, status, expected, actual }, extra) => json(await calls.hangUp(callId, status, expected, actual, extra.signal)));
+  server.tool("voice_call_hang_up", "End the voice interaction and return its state, transcript, and recent logs.",
+    { callId: z.string() },
+    async ({ callId }) => json(await calls.hangUp(callId)));
   const previous = server.server.onclose;
   server.server.onclose = () => { previous?.(); void calls.close(); };
   return calls;

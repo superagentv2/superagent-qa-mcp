@@ -3,13 +3,19 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Environment, QaMcpConfig } from "../config.js";
 import { result } from "../evidence.js";
-import { buildQaRunReport, renderQaRunMarkdown, type QaRunReport } from "./report.js";
+import { appendLog, capLogMessage, type InteractionLog } from "./logs.js";
 
 type TextConfig = Partial<Pick<QaMcpConfig, "textAssistantBaseUrl" | "textAssistantBearerToken" | "textEnvironments">>;
 type Binding = { baseUrl?: URL; token: string; configProblem?: string };
-type Verdict = { status: "pass" | "fail"; expected: string; actual: string };
-type EndResult = { conversationId: string; report: QaRunReport; markdown: string };
-type Run = Pick<QaRunReport, "runId" | "environment" | "scenario" | "startedAt" | "transcript" | "logs" | "adapterSignals" | "blockedReason"> & {
+type EndResult = {
+  runId: string;
+  environment: Environment;
+  state: "ended" | "blocked";
+  transcript: { role: "user" | "assistant"; text: string; at: string }[];
+  logs: InteractionLog[];
+  blockedReason?: string;
+};
+type Run = Pick<EndResult, "runId" | "environment" | "transcript" | "logs" | "blockedReason"> & {
   binding: Binding;
   conversationId: string;
   sessionId: string;
@@ -51,9 +57,9 @@ export class TextConversationRuns {
 
   start(scenario: string, sessionId = "local", environment: Environment = "DEV") {
     if (!scenario.trim()) throw new RunInputError("Scenario must be nonempty");
-    const run: Run = { runId: randomUUID(), conversationId: randomUUID(), sessionId, scenario, environment,
+    const run: Run = { runId: randomUUID(), conversationId: randomUUID(), sessionId, environment,
       binding: this.bind(environment),
-      startedAt: new Date().toISOString(), transcript: [], logs: [], adapterSignals: [], busy: false };
+      transcript: [], logs: [], busy: false };
     if (run.binding.configProblem) this.block(run, run.binding.configProblem);
     this.runs.set(run.runId, run);
     return this.identity(run);
@@ -103,14 +109,11 @@ export class TextConversationRuns {
     return { ...this.identity(run), reply: null };
   }
 
-  async end(runId: string, verdict: Verdict): Promise<EndResult> {
+  async end(runId: string): Promise<EndResult> {
     const run = this.get(runId);
     this.assertIdle(run);
     if (run.final) return structuredClone(run.final);
-    if (!["pass", "fail"].includes(verdict.status) || !verdict.expected.trim() || !verdict.actual.trim()) {
-      throw new RunInputError("End requires pass or fail with nonempty expected and actual");
-    }
-    return this.endRun(run, verdict);
+    return this.endRun(run);
   }
 
   async closeSession(sessionId: string): Promise<EndResult[]> {
@@ -124,12 +127,11 @@ export class TextConversationRuns {
       // A pending POST must settle before DELETE to avoid recreating the conversation.
       await run.pending;
       if (run.final) return structuredClone(run.final);
-      return this.endRun(run, { status: "fail", expected: "Conversation ended explicitly",
-        actual: "session closed before end" });
+      return this.endRun(run);
     }));
   }
 
-  private async endRun(run: Run, verdict: Verdict): Promise<EndResult> {
+  private async endRun(run: Run): Promise<EndResult> {
     this.beginOperation(run);
     try {
       if (!run.binding.configProblem) {
@@ -142,10 +144,9 @@ export class TextConversationRuns {
     } catch (error) {
       this.block(run, this.transportReason("Text cleanup", error));
     }
-    const report = buildQaRunReport({ runId: run.runId, environment: run.environment, channel: "text", scenario: run.scenario,
-      startedAt: run.startedAt, ...verdict, blockedReason: run.blockedReason,
-      transcript: run.transcript, logs: run.logs, adapterSignals: run.adapterSignals });
-    run.final = { conversationId: run.conversationId, report, markdown: renderQaRunMarkdown(report) };
+    run.final = structuredClone({ runId: run.runId, environment: run.environment,
+      state: run.blockedReason ? "blocked" : "ended", transcript: run.transcript, logs: run.logs,
+      ...(run.blockedReason ? { blockedReason: run.blockedReason } : {}) });
     this.finishOperation(run);
     return structuredClone(run.final);
   }
@@ -174,17 +175,17 @@ export class TextConversationRuns {
 
   private identity(run: Run) {
     return { runId: run.runId, environment: run.environment, conversationId: run.conversationId,
-      state: run.final ? "ended" as const : run.blockedReason ? "blocked" as const : "active" as const,
+      state: run.blockedReason ? "blocked" as const : run.final ? "ended" as const : "active" as const,
       ...(run.blockedReason ? { blockedReason: run.blockedReason } : {}) };
   }
 
   private log(run: Run, level: string, message: string) {
-    run.logs.push({ source: "text-client", level, message, at: new Date().toISOString() });
+    appendLog(run.logs, { source: "text-client", level, message, at: new Date().toISOString() });
   }
 
   // Django text-client failures do not establish a codex-http-adapter failure.
   private block(run: Run, evidence: string) {
-    run.blockedReason = run.blockedReason ? `${run.blockedReason}; ${evidence}` : evidence;
+    run.blockedReason = capLogMessage(run.blockedReason ? `${run.blockedReason}; ${evidence}` : evidence);
     this.log(run, "error", evidence);
   }
 
@@ -194,16 +195,22 @@ export class TextConversationRuns {
   }
 
   private captureTrace(run: Run, trace: unknown) {
-    if (trace == null) return;
-    // Reuse the existing evidence redaction before encoding trace data into log strings.
-    const clean = JSON.parse(result(trace).content[0].text);
-    const events: unknown[] = Array.isArray(clean?.events) ? clean.events : [];
-    for (const event of events) {
-      const item = event as { at?: unknown; kind?: unknown } | null;
-      run.logs.push({ source: "django-text-trace", level: "info", message: JSON.stringify(event),
-        at: typeof item?.at === "string" ? item.at : new Date().toISOString() });
+    if (!trace || typeof trace !== "object") return;
+    const { events, omitted_events } = trace as { events?: unknown; omitted_events?: unknown };
+    for (const event of Array.isArray(events) ? events : []) {
+      if (!event || typeof event !== "object") continue;
+      const item = event as { kind?: unknown; name?: unknown; at?: unknown };
+      const kind = typeof item.kind === "string" ? item.kind : "trace_event";
+      const name = typeof item.name === "string" ? item.name : "";
+      // Only summarize identifiers; never serialize event data, prompts, or tool results.
+      const message = JSON.parse(result({ message: name ? `${kind}: ${name}` : kind }).content[0].text).message as string;
+      const timestamp = typeof item.at === "string" && item.at.length <= 40 ? Date.parse(item.at) : NaN;
+      appendLog(run.logs, { source: "django-text-trace", level: "info", message,
+        at: Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : new Date().toISOString() });
     }
-    if (clean?.omitted_events) this.log(run, "warn", `Django trace omitted ${clean.omitted_events} events`);
+    if (typeof omitted_events === "number" && Number.isFinite(omitted_events) && omitted_events > 0) {
+      this.log(run, "warn", `Django trace omitted ${omitted_events} events`);
+    }
   }
 }
 
@@ -227,14 +234,13 @@ export function registerTextTools(server: McpServer, runs: TextConversationRuns,
         text: error instanceof RunInputError ? error.message : "Text QA operation failed; check server logs" }] };
     }
   };
-  server.tool("text_conversation_start", "Start an in-memory Django text AI QA run in DEV (default) or STAGING (production data). Does not exercise WhatsApp delivery.",
+  server.tool("text_conversation_start", "Start a Django text conversation in DEV (default) or STAGING (production data). Does not exercise WhatsApp delivery.",
     { scenario: nonempty, environment: z.enum(["DEV", "STAGING"]).default("DEV") },
     async ({ scenario, environment }) => call(() => runs.start(scenario, sessionId, environment)));
   server.tool("text_conversation_send", "Send one user message and append Django's reply. Await each send before sending another. Client or service failures block the run.",
     { runId, message: nonempty }, async ({ runId, message }) => call(() => runs.send(runId, message)));
-  server.tool("text_conversation_transcript", "Read the ordered user/assistant transcript of an active or ended text run.",
+  server.tool("text_conversation_transcript", "Read the ordered user/assistant conversation transcript.",
     { runId }, async ({ runId }) => call(() => runs.transcript(runId)));
-  server.tool("text_conversation_end", "Delete the Django conversation and return a QA report plus defect markdown. Supply your verdict; client or service failures, including cleanup blockers, override pass/fail. Repeated end returns the original report.",
-    { runId, status: z.enum(["pass", "fail"]), expected: nonempty, actual: nonempty },
-    async ({ runId, ...verdict }) => call(() => runs.end(runId, verdict)));
+  server.tool("text_conversation_end", "End the Django conversation and return its state, transcript, and short logs. Repeated end returns the same result.",
+    { runId }, async ({ runId }) => call(() => runs.end(runId)));
 }

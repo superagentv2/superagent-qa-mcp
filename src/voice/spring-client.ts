@@ -24,8 +24,4 @@ export class VoiceSpringClient {
     return { token: result.token, url: result.url, roomName: result.roomName };
   }
 
-  async finalTranscript(roomName: string, signal?: AbortSignal): Promise<string | undefined> {
-    const result = await this.call(`/v1/admin/voice-sessions/by-room/${encodeURIComponent(roomName)}`, "GET", undefined, signal);
-    return typeof result?.transcript === "string" && result.transcript.length ? result.transcript : undefined;
-  }
 }

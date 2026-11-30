@@ -11,7 +11,6 @@ const variables = ["QA_TEXT_ASSISTANT_BASE_URL", "QA_TEXT_ASSISTANT_BEARER_TOKEN
   "QA_VOICE_BACKEND_URL", "QA_VOICE_API_KEY", "QA_VOICE_USER_ID"];
 const settings = Object.fromEntries(variables.flatMap((name, i) =>
   ["DEV", "STAGING"].map(env => [`${name}_${env}`, i === 0 || i === 2 ? `https://${env.toLowerCase()}.invalid/` : `${env}-${i}`])));
-const verdict = { status: "pass", expected: "Reply", actual: "Reply" };
 function environment(t, values = {}) {
   for (const key of [...variables.flatMap(name => [name, `${name}_DEV`, `${name}_STAGING`]), "QA_VOICE_TIME_ZONE"]) {
     const before = process.env[key];
@@ -65,38 +64,38 @@ test("text defaults to DEV; interleaved STAGING stays bound through send, transc
   await runs.send(staging.runId, "Hello");
   await runs.send(dev.runId, "Hello");
   assert.equal(runs.transcript(staging.runId).environment, "STAGING");
-  const end = await runs.end(staging.runId, verdict);
-  assert.equal(end.report.environment, "STAGING");
-  assert.match(end.markdown, /\*\*Environment:\*\* STAGING/);
-  assert.deepEqual(await runs.end(staging.runId, verdict), end);
+  const end = await runs.end(staging.runId);
+  assert.equal(end.environment, "STAGING");
+  assert.deepEqual(await runs.end(staging.runId), end);
   const closed = await runs.closeSession("session");
-  assert.equal(closed.find(item => item.report.runId === dev.runId).report.environment, "DEV");
+  assert.equal(closed.find(item => item.runId === dev.runId).environment, "DEV");
   assert.deepEqual(requests.map(r => [new URL(r.url).hostname, r.headers.Authorization, r.method]), [
     ["staging.invalid", "Bearer STAGING-1", "POST"], ["dev.invalid", "Bearer DEV-1", "POST"],
     ["staging.invalid", "Bearer STAGING-1", "DELETE"], ["dev.invalid", "Bearer DEV-1", "DELETE"],
   ]);
 });
 
-test("voice defaults to DEV and binds explicit STAGING through RTC, transcript and final Spring fetch", async t => {
+test("voice defaults to DEV and binds explicit STAGING through RTC, transcript and hang-up", async t => {
   environment(t, { ...settings, QA_VOICE_TIME_ZONE: "Africa/Tunis" });
   const f = voice();
   const dev = await f.calls.start();
   assert.equal(dev.environment, "DEV");
-  await f.calls.hangUp(dev.callId, "pass");
+  await f.calls.hangUp(dev.callId);
   const staging = await f.calls.start("Stage", undefined, "STAGING");
   assert.equal(staging.environment, "STAGING");
   process.env.QA_VOICE_BACKEND_URL_STAGING = "https://changed.invalid/";
   process.env.QA_VOICE_API_KEY_STAGING = "changed";
   assert.equal((await f.calls.send(staging.callId, "Hello")).environment, "STAGING");
   assert.equal(f.calls.transcript(staging.callId).environment, "STAGING");
-  const end = await f.calls.hangUp(staging.callId, "pass");
+  const end = await f.calls.hangUp(staging.callId);
   assert.equal(end.environment, "STAGING");
-  assert.equal(end.finalTranscript, "Persisted reply");
-  assert.deepEqual(await f.calls.hangUp(staging.callId, "fail"), end);
+  assert.equal(end.state, "ended");
+  assert.equal(end.transcript.at(-1).text, "Reply");
+  assert.deepEqual(await f.calls.hangUp(staging.callId), end);
   assert.deepEqual(f.requests.map(r => [new URL(r.url).hostname, r.headers["X-API-Key"]]), [
-    ["dev.invalid", "DEV-3"], ["dev.invalid", "DEV-3"], ["staging.invalid", "STAGING-3"], ["staging.invalid", "STAGING-3"],
+    ["dev.invalid", "DEV-3"], ["staging.invalid", "STAGING-3"],
   ]);
-  assert.deepEqual(JSON.parse(f.requests[2].body), { userId: "STAGING-4", participantName: "User", timeZone: "Africa/Tunis" });
+  assert.deepEqual(JSON.parse(f.requests[1].body), { userId: "STAGING-4", participantName: "User", timeZone: "Africa/Tunis" });
   assert.deepEqual(f.connections.map(c => c.url), ["wss://dev.invalid", "wss://staging.invalid"]);
 });
 
@@ -111,7 +110,7 @@ for (const env of ["DEV", "STAGING"]) {
         assert.equal(start.state, "blocked");
         assert.ok(start.blockedReason.includes(`${variable}_${env}`));
         assert.equal((await runs.send(start.runId, "Hello")).state, "blocked");
-        assert.equal((await runs.end(start.runId, verdict)).report.environment, env);
+        assert.equal((await runs.end(start.runId)).environment, env);
       } else {
         const f = voice();
         const start = await f.calls.start("Missing", undefined, env);
@@ -119,7 +118,7 @@ for (const env of ["DEV", "STAGING"]) {
         assert.equal(start.status, "blocked");
         assert.ok(start.blockedReason.includes(`${variable}_${env}`));
         assert.equal((await f.calls.send(start.callId, "Hello")).status, "blocked");
-        assert.equal((await f.calls.hangUp(start.callId, "pass")).environment, env);
+        assert.equal((await f.calls.hangUp(start.callId)).environment, env);
         assert.equal(f.requests.length, 0);
         assert.equal(f.connections.length, 0);
       }
