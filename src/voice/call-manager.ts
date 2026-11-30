@@ -14,7 +14,7 @@ type Call = {
   replyGeneration?: number;
   replies?: VoiceTurn[];
   initialAgent?: string;
-  speechStarted: Set<string>;
+  initialReadyAt?: number;
   replacements: Set<string>;
   remoteEnded?: boolean;
   finalized?: boolean;
@@ -24,6 +24,9 @@ type Call = {
   listeners: Set<() => void>;
   disconnecting?: Promise<void>;
 };
+// Matches superagentv2_agentv2/django_project/apps/voice_assistant/livekit/handoff.py
+// wait_for_initialization(..., timeout: float = 15).
+const WORKFLOW_INITIALIZATION_TIMEOUT_MS = 15_000;
 const now = () => new Date().toISOString();
 
 export class VoiceCallManager {
@@ -69,7 +72,7 @@ export class VoiceCallManager {
       const turn: VoiceTurn = { role: "assistant", text: event.text, at: event.at,
         agentIdentity: event.identity, agent: initial ? "legacy" : replacement ? "v2" : "unknown",
         attribution: initial ? "ordinary-call-route" : replacement ? "observed-participant-replacement" : "unconfirmed" };
-      call.speechStarted.add(event.identity);
+      if (initial) call.initialReadyAt ??= Date.now();
       call.result.transcript.push(turn);
       if (call.replies && (event.generation === undefined || event.generation === call.replyGeneration)) call.replies.push(turn);
       if (replacement) this.handoff(call, event.identity, event.at);
@@ -77,9 +80,12 @@ export class VoiceCallManager {
     } else if (event.type === "input") call.replyGeneration = event.generation;
     else if (event.type === "busy") {
       call.idle.delete(event.identity);
-      if (event.speech) call.speechStarted.add(event.identity);
+      if (event.speech && event.identity === call.initialAgent) call.initialReadyAt ??= Date.now();
     }
-    else if (event.type === "idle") call.idle.add(event.identity);
+    else if (event.type === "idle") {
+      call.idle.add(event.identity);
+      if (event.identity === call.initialAgent) call.initialReadyAt ??= Date.now();
+    }
     else if (event.type === "disconnect") {
       if (call.result.transcript.some(turn => turn.role === "assistant")) {
         call.remoteEnded = true;
@@ -107,18 +113,17 @@ export class VoiceCallManager {
       check();
     });
   }
-  private async greeting(call: Call, signal?: AbortSignal) {
-    const started = () => !!call.initialAgent && call.speechStarted.has(call.initialAgent);
-    if (!started()) {
-      let expired = false;
-      const timer = setTimeout(() => { expired = true; this.notify(call); }, 5000);
-      try { await this.wait(call, () => started() || expired, signal); }
-      finally { clearTimeout(timer); }
-    }
-    // The grace bounds only the start of speech; completion follows agent state
-    // and closed transcription streams under the existing cancellation signal.
-    if (started()) await this.wait(call, () => !!call.initialAgent && call.idle.has(call.initialAgent) &&
-      call.result.transcript.some(turn => turn.role === "assistant" && turn.agentIdentity === call.initialAgent), signal);
+  private async greeting(call: Call, signal?: AbortSignal): Promise<string | null> {
+    const turns = () => call.result.transcript.filter(turn => turn.role === "assistant" && turn.agentIdentity === call.initialAgent);
+    const complete = () => !!call.initialAgent && call.idle.has(call.initialAgent) && turns().length > 0;
+    if (complete()) return turns().map(turn => turn.text).join("\n");
+    const remaining = Math.max(0, call.initialReadyAt! + WORKFLOW_INITIALIZATION_TIMEOUT_MS - Date.now());
+    let expired = remaining === 0;
+    const timer = setTimeout(() => { expired = true; this.notify(call); }, remaining);
+    try {
+      await this.wait(call, () => complete() || expired, signal);
+      return !expired && complete() ? turns().map(turn => turn.text).join("\n") : null;
+    } finally { clearTimeout(timer); }
   }
   private get(callId: string) {
     const call = this.calls.get(callId);
@@ -146,11 +151,12 @@ export class VoiceCallManager {
       ['userId', 'QA_VOICE_USER_ID']] as const)
       .filter(([key]) => !config[key]?.trim()).map(([, name]) => `${name}_${environment}`);
     const configProblem = missing.length ? `${environment} voice client is not configured: set ${missing.join(", ")}` : undefined;
-    const call: Call = { spring: new VoiceSpringClient(config, this.request), active: true, busy: true, speechStarted: new Set(), departed: new Set(), replacements: new Set(), idle: new Set(), listeners: new Set(),
+    const call: Call = { spring: new VoiceSpringClient(config, this.request), active: true, busy: true, departed: new Set(), replacements: new Set(), idle: new Set(), listeners: new Set(),
       result: { callId: randomUUID(), environment, roomName: "", status: "blocked", transcript: [], logs: [], handoffs: [], startedAt: now(), endedAt: "" } };
     this.calls.set(call.result.callId, call);
     if (scenario) this.log(call, `Scenario: ${scenario}`);
     let failureCategory = "configuration_invalid";
+    let initialGreeting: string | null = null;
     try {
       if (configProblem) throw new Error(configProblem);
       const backend = new URL(config.backendUrl);
@@ -163,19 +169,19 @@ export class VoiceCallManager {
       failureCategory = "livekit_connect_failed";
       call.client = await this.factory(event => this.event(call, event));
       if (!call.active) { await call.client.disconnect(); throw new Error("Call ended during client creation"); }
-      // RTC owns connection timing; the greeting grace only bounds when speech starts.
+      // RTC owns connection timing; greeting completion is bounded after observed readiness.
       const cancel = () => { this.blocked(call, "Voice operation cancelled"); void this.disconnect(call); };
       signal?.addEventListener("abort", cancel, { once: true });
       try {
         signal?.throwIfAborted();
         await call.client.connect(token.url, token.token);
         failureCategory = "agent_not_ready";
-        await this.wait(call, () => !!call.initialAgent && call.idle.has(call.initialAgent), signal);
-        await this.greeting(call, signal);
+        await this.wait(call, () => call.initialReadyAt !== undefined, signal);
+        initialGreeting = await this.greeting(call, signal);
       } finally { signal?.removeEventListener("abort", cancel); }
       this.log(call, "Caller connected; agent ready; no microphone published");
       return { callId: call.result.callId, environment: call.result.environment, roomName: call.result.roomName,
-        greeting: call.result.transcript.filter(turn => turn.role === "assistant" && turn.agentIdentity === call.initialAgent).map(turn => turn.text).join("\n") || null };
+        greeting: initialGreeting };
     } catch (error) {
       if (signal?.aborted || !call.active && !call.remoteEnded) failureCategory = "cancelled";
       this.log(call, `Voice call start failed: ${failureCategory}`, "error");
