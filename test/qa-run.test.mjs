@@ -330,3 +330,38 @@ test("trace summaries cap huge names and timestamps and ignore nested payloads",
   assert.doesNotMatch(JSON.stringify(ended), /never-include/);
   assert.ok(JSON.stringify(ended).length < 20000);
 });
+
+for (const recover of [true, false]) {
+  test(`DELETE transport failure retries once and ${recover ? "recovers" : "remains blocked after two failures"}`, async () => {
+    const requests = [];
+    const runs = new TextConversationRuns(config, async (url, options) => {
+      requests.push({ url: String(url), ...options });
+      if (!recover || requests.length === 1) throw new TypeError("private endpoint socket error");
+      return new Response(null, { status: 204 });
+    });
+    const { runId } = runs.start("Cleanup retry");
+    const ended = await runs.end(runId);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0], requests[1]);
+    assert.equal(requests[0].method, "DELETE");
+    assert.equal(ended.state, recover ? "ended" : "blocked");
+    assert.equal(ended.logs.filter(log => /retry/i.test(log.message)).length, 1);
+    assert.ok(ended.logs.every(log => log.message.length <= 500));
+    assert.doesNotMatch(JSON.stringify(ended), /private endpoint/);
+    assert.deepEqual(await runs.end(runId), ended);
+    assert.equal(requests.length, 2);
+  });
+}
+
+test("DELETE HTTP failures are not retried", async () => {
+  let attempts = 0;
+  const runs = new TextConversationRuns(config, async () => {
+    attempts++;
+    return new Response(null, { status: 503 });
+  });
+  const { runId } = runs.start("HTTP cleanup failure");
+  const ended = await runs.end(runId);
+  assert.equal(ended.state, "blocked");
+  assert.equal(attempts, 1);
+  assert.equal(ended.logs.filter(log => /retry/i.test(log.message)).length, 0);
+});

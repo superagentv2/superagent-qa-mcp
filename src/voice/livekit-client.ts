@@ -7,12 +7,14 @@ export class NodeVoiceClient implements VoiceClient {
   private seen = new Set<string>();
   private states = new Map<string, string>();
   private stopped = false;
+  private generation = 0;
   constructor(private room: Room, private emit: (event: VoiceEvent) => void,
     private audioKind: number, private agentKind: number) {
     const participant = (p: RemoteParticipant) => {
       if (p.kind !== this.agentKind) return;
       this.emit({ type: "participant", identity: p.identity, connected: true });
       this.states.set(p.identity, p.attributes["lk.agent.state"] ?? "initializing");
+      if (this.states.get(p.identity) === "speaking") this.emit({ type: "busy", identity: p.identity, speech: true });
       for (const publication of p.trackPublications.values()) this.subscribe(publication);
       this.idle(p.identity);
     };
@@ -29,6 +31,7 @@ export class NodeVoiceClient implements VoiceClient {
     room.on("participantAttributesChanged", (changed, p) => {
       if (p.kind !== this.agentKind || !changed["lk.agent.state"]) return;
       this.states.set(p.identity, changed["lk.agent.state"]);
+      if (changed["lk.agent.state"] !== "listening") this.emit({ type: "busy", identity: p.identity, speech: changed["lk.agent.state"] === "speaking" });
       this.idle(p.identity);
     });
     room.on("trackSubscriptionFailed", () => this.emit({ type: "error", message: "Agent audio subscription failed" }));
@@ -41,9 +44,11 @@ export class NodeVoiceClient implements VoiceClient {
       if (this.seen.has(key)) { void reader.close(); return; }
       this.seen.add(key);
       this.reading.set(identity, (this.reading.get(identity) ?? 0) + 1);
+      const generation = this.generation;
+      this.emit({ type: "busy", identity, speech: true });
       const at = new Date(reader.info.timestamp).toISOString();
       void reader.readAll().then(text => {
-        if (text.trim()) this.emit({ type: "text", identity, text, at });
+        if (text.trim()) this.emit({ type: "text", identity, text, at, generation });
       }).catch(() => {
         if (!this.stopped) this.emit({ type: "error", message: "Agent transcription stream failed" });
       }).finally(() => {
@@ -74,6 +79,7 @@ export class NodeVoiceClient implements VoiceClient {
   async sendText(text: string) {
     if (!this.room.localParticipant) throw new Error("LiveKit caller is not connected");
     // Match TypedReplyComposer: broadcast survives worker replacement in the same room.
+    this.emit({ type: "input", generation: ++this.generation });
     await this.room.localParticipant.sendText(text, { topic: "lk.chat" });
   }
   async disconnect() {

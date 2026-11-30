@@ -600,7 +600,7 @@ base, including `/api` when applicable), `QA_VOICE_API_KEY_DEV` / `_STAGING`, an
 The API key authenticates to Spring; the configured user ID supplies caller identity.
 No Clerk token or LiveKit administrative credentials are needed.
 
-- `voice_call_start({scenario?, environment?})` → `{callId, roomName, environment, greeting?}` after agent readiness.
+- `voice_call_start({scenario?, environment?})` → `{callId, roomName, environment, greeting}` after readiness and greeting completion; startup allows five seconds after readiness for greeting speech to begin. `greeting` is the completed initial speech or `null` if none begins in that grace period; captured speech remains in the transcript.
 - `voice_call_send_text({callId, text})` → `{reply, turns, handoffs, ...}` after completed transcription streams and the replying agent's listening state.
 - `voice_call_transcript({callId})` → captured turns, logs, handoffs, bound environment, and active state.
 - `voice_call_hang_up({callId})` → `{callId, environment, state, transcript, logs, blockedReason?}`.

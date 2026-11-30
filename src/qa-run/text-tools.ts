@@ -135,11 +135,21 @@ export class TextConversationRuns {
     this.beginOperation(run);
     try {
       if (!run.binding.configProblem) {
-        const response = await this.request(new URL(`internal/text-assistant/conversations/${run.conversationId}/`, run.binding.baseUrl), {
-          method: "DELETE", redirect: "error", headers: { Authorization: `Bearer ${run.binding.token}` },
-        });
-        this.log(run, "info", `Cleanup HTTP ${response.status}; conversation_id=${run.conversationId}`);
-        if (!response.ok) this.block(run, `Text cleanup failed with HTTP ${response.status}; conversation_id=${run.conversationId}`);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let response: Response;
+          try {
+            response = await this.request(new URL(`internal/text-assistant/conversations/${run.conversationId}/`, run.binding.baseUrl), {
+              method: "DELETE", redirect: "error", headers: { Authorization: `Bearer ${run.binding.token}` },
+            });
+          } catch (error) {
+            if (attempt === 1) throw error;
+            this.log(run, "warn", "Text cleanup transport error; retrying DELETE once");
+            continue;
+          }
+          this.log(run, "info", `Cleanup HTTP ${response.status}; conversation_id=${run.conversationId}`);
+          if (!response.ok) this.block(run, `Text cleanup failed with HTTP ${response.status}; conversation_id=${run.conversationId}`);
+          break;
+        }
       }
     } catch (error) {
       this.block(run, this.transportReason("Text cleanup", error));

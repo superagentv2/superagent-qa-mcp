@@ -199,11 +199,11 @@ test("Node adapter ignores caller transcription, deduplicates streams, and waits
   handler(reader, { identity: "legacy" });
   assert.equal(closed, 2);
   room.emit("participantAttributesChanged", { "lk.agent.state": "listening" }, old);
-  assert.deepEqual(events, []);
+  assert.deepEqual(events, [{ type: "busy", identity: "legacy", speech: true }]);
   complete("Complete reply");
   await tick();
-  assert.deepEqual(events.map(e => e.type), ["text", "idle"]);
-  assert.equal(events[0].text, "Complete reply");
+  assert.deepEqual(events.map(e => e.type), ["busy", "text", "idle"]);
+  assert.equal(events[1].text, "Complete reply");
   await client.disconnect();
 });
 
@@ -349,12 +349,16 @@ test("sendText rejecting on remote end still returns received speech", async () 
 });
 
 
-test("intentional hang-up without assistant speech succeeds", async () => {
+test("intentional hang-up without assistant speech succeeds", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const f = fixture({ connect: async emit => {
     emit({ type: "participant", identity: "legacy", connected: true });
     emit({ type: "idle", identity: "legacy" });
   } });
-  const { callId } = await f.calls.start();
+  const starting = f.calls.start();
+  await tick();
+  t.mock.timers.tick(5000);
+  const { callId } = await starting;
   const result = await f.calls.hangUp(callId);
   assert.equal(result.state, "ended");
   assert.deepEqual(result.transcript, []);
@@ -418,4 +422,209 @@ test("hang-up tool takes only callId and marks cleanup failures as tool errors",
       ? ["blockedReason", "callId", "environment", "logs", "state", "transcript"]
       : ["callId", "environment", "logs", "state", "transcript"]);
   }
+});
+
+test("Node stream opened before publish stays out of the send reply when it completes later", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const room = new FakeRoom();
+  const old = agent("legacy");
+  room.remoteParticipants.set(old.identity, old);
+  const calls = new VoiceCallManager(config, async emit => new NodeVoiceClient(room, emit, 1, 4),
+    async () => Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }));
+  const starting = calls.start();
+  await tick();
+  t.mock.timers.tick(5000);
+  const { callId } = await starting;
+  const handler = room.handlers.get("lk.transcription");
+  let finishGreeting;
+  handler({ info: { streamId: "late-greeting", timestamp: Date.now() },
+    readAll: () => new Promise(resolve => { finishGreeting = resolve; }), close: async () => {} }, { identity: "legacy" });
+  let finished = false;
+  const pending = calls.send(callId, "My question").then(value => { finished = true; return value; });
+  finishGreeting("Pre-send greeting");
+  await tick();
+  try {
+    assert.equal(finished, false, "pre-send speech must not satisfy the send");
+    handler({ info: { streamId: "real-reply", timestamp: Date.now() },
+      readAll: async () => "Actual reply", close: async () => {} }, { identity: "legacy" });
+    const result = await pending;
+    assert.equal(result.reply, "Actual reply");
+    assert.deepEqual(result.turns.map(turn => turn.text), ["Actual reply"]);
+    assert.deepEqual(calls.transcript(callId).transcript.map(turn => turn.text), ["My question", "Pre-send greeting", "Actual reply"]);
+  } finally { await calls.hangUp(callId); }
+});
+
+test("Node adapter emits busy when streams open or an agent leaves listening", async () => {
+  const room = new FakeRoom();
+  const old = agent("legacy");
+  room.remoteParticipants.set(old.identity, old);
+  const events = [];
+  const client = new NodeVoiceClient(room, event => events.push(event), 1, 4);
+  await client.connect("url", "token");
+  events.length = 0;
+  room.emit("participantAttributesChanged", { "lk.agent.state": "speaking" }, old);
+  assert.deepEqual(events, [{ type: "busy", identity: "legacy", speech: true }]);
+  events.length = 0;
+  let finish;
+  room.handlers.get("lk.transcription")({ info: { streamId: "open", timestamp: Date.now() },
+    readAll: () => new Promise(resolve => { finish = resolve; }), close: async () => {} }, { identity: "legacy" });
+  assert.deepEqual(events, [{ type: "busy", identity: "legacy", speech: true }]);
+  finish("Speech");
+  await tick();
+  await client.disconnect();
+});
+
+test("busy events invalidate idle readiness until the agent is idle again", async () => {
+  const f = fixture({ connect: async emit => {
+    emit({ type: "participant", identity: "legacy", connected: true });
+    emit({ type: "idle", identity: "legacy" });
+    emit({ type: "busy", identity: "legacy" });
+  } });
+  let finished = false;
+  const pending = f.calls.start().then(value => { finished = true; return value; });
+  await tick();
+  try {
+    assert.equal(finished, false);
+    f.emit(turn("legacy", "Greeting"));
+    f.emit({ type: "idle", identity: "legacy" });
+    assert.equal((await pending).greeting, "Greeting");
+  } finally { await f.calls.close(); }
+});
+
+test("start returns greeting null only after five seconds ready with no assistant speech", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture({ connect: async emit => {
+    emit({ type: "participant", identity: "legacy", connected: true });
+    emit({ type: "idle", identity: "legacy" });
+  } });
+  let completed = false;
+  const starting = f.calls.start().then(result => { completed = true; return result; });
+  await tick();
+  assert.equal(completed, false);
+  t.mock.timers.tick(4999);
+  await tick();
+  assert.equal(completed, false);
+  t.mock.timers.tick(1);
+  const started = await starting;
+  assert.equal(started.greeting, null);
+  assert.equal(started.status, undefined);
+  await f.calls.hangUp(started.callId);
+});
+
+test("delayed greeting starts within grace then waits for stream completion without a deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const room = new FakeRoom();
+  room.remoteParticipants.set("legacy", agent("legacy"));
+  const calls = new VoiceCallManager(config, async emit => new NodeVoiceClient(room, emit, 1, 4),
+    async () => Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }));
+  let completed = false;
+  const starting = calls.start().then(result => { completed = true; return result; });
+  await tick();
+  t.mock.timers.tick(4999);
+  let finish;
+  room.handlers.get("lk.transcription")({ info: { streamId: "greeting", timestamp: Date.now() },
+    readAll: () => new Promise(resolve => { finish = resolve; }), close: async () => {} }, { identity: "legacy" });
+  await tick();
+  t.mock.timers.tick(60000);
+  await tick();
+  assert.equal(completed, false, "an open greeting must outlive the start grace");
+  finish("Complete delayed greeting");
+  const result = await starting;
+  assert.equal(result.greeting, "Complete delayed greeting");
+  await calls.hangUp(result.callId);
+});
+
+test("another agent listening does not start the initial agent readiness grace", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture({ connect: async emit => {
+    emit({ type: "participant", identity: "legacy", connected: true });
+    emit({ type: "participant", identity: "other", connected: true });
+    emit({ type: "idle", identity: "other" });
+  } });
+  let completed = false;
+  const starting = f.calls.start().then(result => { completed = true; return result; });
+  await tick();
+  t.mock.timers.tick(10000);
+  await tick();
+  assert.equal(completed, false);
+  f.emit(turn("legacy", "Initial greeting"));
+  f.emit({ type: "idle", identity: "legacy" });
+  const result = await starting;
+  assert.equal(result.greeting, "Initial greeting");
+  await f.calls.hangUp(result.callId);
+});
+
+test("cancellation during greeting grace stays blocked and clears its timer", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture({ connect: async emit => {
+    emit({ type: "participant", identity: "legacy", connected: true });
+    emit({ type: "idle", identity: "legacy" });
+  } });
+  const controller = new AbortController();
+  const starting = f.calls.start(undefined, controller.signal);
+  await tick();
+  controller.abort();
+  const result = await starting;
+  assert.equal(result.status, "blocked");
+  t.mock.timers.tick(5000);
+  assert.equal(f.disconnected(), 1);
+});
+
+test("thinking during readiness grace is not mistaken for a greeting stream", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture({ connect: async emit => {
+    emit({ type: "participant", identity: "legacy", connected: true });
+    emit({ type: "idle", identity: "legacy" });
+  } });
+  const starting = f.calls.start();
+  await tick();
+  f.emit({ type: "busy", identity: "legacy", speech: false });
+  t.mock.timers.tick(5000);
+  const result = await starting;
+  assert.equal(result.greeting, null);
+  await f.calls.hangUp(result.callId);
+});
+
+test("MCP close during greeting grace remains blocked after grace expiry", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture({ connect: async emit => {
+    emit({ type: "participant", identity: "legacy", connected: true });
+    emit({ type: "idle", identity: "legacy" });
+  } });
+  const starting = f.calls.start();
+  await tick();
+  await f.calls.close();
+  const result = await starting;
+  assert.equal(result.status, "blocked");
+  assert.equal(result.blockedReason, "MCP session closed");
+  t.mock.timers.tick(5000);
+  assert.equal(f.disconnected(), 1);
+});
+
+test("speaking then listening before transcription still waits for the completed greeting", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const room = new FakeRoom();
+  const initial = agent("legacy");
+  room.remoteParticipants.set("legacy", initial);
+  const calls = new VoiceCallManager(config, async emit => new NodeVoiceClient(room, emit, 1, 4),
+    async () => Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }));
+  let completed = false;
+  const starting = calls.start().then(result => { completed = true; return result; });
+  await tick();
+  room.emit("participantAttributesChanged", { "lk.agent.state": "speaking" }, initial);
+  room.emit("participantAttributesChanged", { "lk.agent.state": "listening" }, initial);
+  await tick();
+  try {
+    assert.equal(completed, false, "listening without captured greeting text is incomplete");
+    let finish;
+    room.handlers.get("lk.transcription")({ info: { streamId: "late-header", timestamp: Date.now() },
+      readAll: () => new Promise(resolve => { finish = resolve; }), close: async () => {} }, { identity: "legacy" });
+    t.mock.timers.tick(60000);
+    await tick();
+    assert.equal(completed, false);
+    finish("Captured greeting");
+    const result = await starting;
+    assert.equal(result.greeting, "Captured greeting");
+    await calls.hangUp(result.callId);
+  } finally { await calls.close(); }
 });
