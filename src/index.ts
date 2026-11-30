@@ -14,6 +14,7 @@ import { errorMessage, logEvent, redactUrl, responseByteLength, withLogContext }
 import { QaRunnerClient } from "./qa-client.js";
 import { registerEvidenceTools } from "./evidence.js";
 import { registerTemplatePromotionTools } from "./template-promotion.js";
+import { registerVoiceTools } from "./voice/voice-tools.js";
 
 const config = loadConfig();
 const qa = new QaRunnerClient(config);
@@ -66,6 +67,7 @@ const originalTool = server.tool.bind(server) as (...args: any[]) => unknown;
 
 registerEvidenceTools(server);
 registerTemplatePromotionTools(server);
+registerVoiceTools(server);
 
 const boolDefault = (value: boolean) => z.boolean().default(value);
 const intDefault = (value: number, min = 1, max = 500) =>
