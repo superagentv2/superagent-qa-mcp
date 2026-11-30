@@ -26,7 +26,7 @@ export class TextConversationRuns {
   constructor(config: TextConfig, private readonly request: typeof fetch = fetch) {
     this.token = config.textAssistantBearerToken?.trim() ?? "";
     if (!config.textAssistantBaseUrl?.trim() || !this.token) {
-      this.configProblem = "Text adapter is not configured: set QA_TEXT_ASSISTANT_BASE_URL and QA_TEXT_ASSISTANT_BEARER_TOKEN";
+      this.configProblem = "Text client is not configured: set QA_TEXT_ASSISTANT_BASE_URL and QA_TEXT_ASSISTANT_BEARER_TOKEN";
       return;
     }
     try {
@@ -43,7 +43,7 @@ export class TextConversationRuns {
     if (!scenario.trim()) throw new RunInputError("Scenario must be nonempty");
     const run: Run = { runId: randomUUID(), conversationId: randomUUID(), scenario,
       startedAt: new Date().toISOString(), transcript: [], logs: [], adapterSignals: [], busy: false };
-    if (this.configProblem) this.block(run, "configuration", this.configProblem);
+    if (this.configProblem) this.block(run, this.configProblem);
     this.runs.set(run.runId, run);
     return this.identity(run);
   }
@@ -77,15 +77,15 @@ export class TextConversationRuns {
       });
       this.captureTrace(run, body?.trace);
       if (!response.ok) {
-        this.block(run, "respond_http", `Text response failed with HTTP ${response.status}; turn_id=${turnId}`);
+        this.block(run, `Text response failed with HTTP ${response.status}; turn_id=${turnId}`);
       } else if (typeof body?.text !== "string" || !body.text.trim()) {
-        this.block(run, "respond_payload", `Text response did not contain nonempty text; turn_id=${turnId}`);
+        this.block(run, `Text response did not contain nonempty text; turn_id=${turnId}`);
       } else {
         run.transcript.push({ role: "assistant", text: body.text, at: new Date().toISOString() });
         return { ...this.identity(run), reply: body.text };
       }
     } catch (error) {
-      this.block(run, "respond_transport", this.transportReason("Text response", error));
+      this.block(run, this.transportReason("Text response", error));
     } finally {
       run.busy = false;
     }
@@ -106,10 +106,10 @@ export class TextConversationRuns {
           method: "DELETE", redirect: "error", headers: { Authorization: `Bearer ${this.token}` },
         });
         this.log(run, "info", `Cleanup HTTP ${response.status}; conversation_id=${run.conversationId}`);
-        if (!response.ok) this.block(run, "cleanup_http", `Text cleanup failed with HTTP ${response.status}; conversation_id=${run.conversationId}`);
+        if (!response.ok) this.block(run, `Text cleanup failed with HTTP ${response.status}; conversation_id=${run.conversationId}`);
       }
     } catch (error) {
-      this.block(run, "cleanup_transport", this.transportReason("Text cleanup", error));
+      this.block(run, this.transportReason("Text cleanup", error));
     } finally {
       run.busy = false;
     }
@@ -137,13 +137,13 @@ export class TextConversationRuns {
   }
 
   private log(run: Run, level: string, message: string) {
-    run.logs.push({ source: "text-adapter", level, message, at: new Date().toISOString() });
+    run.logs.push({ source: "text-client", level, message, at: new Date().toISOString() });
   }
 
-  private block(run: Run, cause: string, evidence: string) {
+  // Django text-client failures do not establish a codex-http-adapter failure.
+  private block(run: Run, evidence: string) {
     run.blockedReason = run.blockedReason ? `${run.blockedReason}; ${evidence}` : evidence;
     this.log(run, "error", evidence);
-    run.adapterSignals.push({ cause, evidence, confidence: "confirmed" });
   }
 
   private transportReason(operation: string, error: unknown): string {

@@ -74,7 +74,10 @@ for (const settings of [{}, { ...config, textAssistantBaseUrl: "not-a-url" }, { 
     assert.equal(state, "blocked");
     assert.ok(blockedReason);
     assert.equal((await runs.send(runId, "Hello")).state, "blocked");
-    assert.equal((await runs.end(runId, summary)).report.status, "blocked");
+    const { report } = await runs.end(runId, summary);
+    assert.equal(report.status, "blocked");
+    assert.deepEqual(report.adapterSignals, []);
+    assert.ok(report.logs.some(log => log.source === "text-client" && log.level === "error"));
   });
 }
 
@@ -100,7 +103,8 @@ for (const [name, response] of [
     assert.ok(result.report.blockedReason);
     if (name.includes("timeout")) assert.match(result.report.blockedReason, /timed out/);
     assert.equal(result.report.transcript.length, 1);
-    assert.equal(result.report.adapterSignals[0].confidence, "confirmed");
+    assert.deepEqual(result.report.adapterSignals, []);
+    assert.ok(result.report.logs.some(log => log.source === "text-client" && log.level === "error"));
     assert.equal(deleted, true);
     assert.ok(!JSON.stringify(result).includes("secret-token"));
     if (name === "upstream") assert.ok(result.report.logs.some(log => log.message.includes("tool_failed")));
@@ -113,6 +117,8 @@ test("cleanup failure prevents pass and retains the conversation identity for re
   const result = await runs.end(start.runId, summary);
   assert.equal(result.report.status, "blocked");
   assert.match(result.report.blockedReason, /cleanup.*503/i);
+  assert.deepEqual(result.report.adapterSignals, []);
+  assert.ok(result.report.logs.some(log => log.source === "text-client" && log.level === "error"));
   assert.equal(result.conversationId, start.conversationId);
 });
 
@@ -170,4 +176,15 @@ test("stdio server exposes all text tools and reports missing adapter configurat
   } finally {
     await client.close();
   }
+});
+
+
+test("a text-client blocker overrides a caller fail without implying a codex-http-adapter failure", async () => {
+  const runs = new TextConversationRuns({}, async () => { assert.fail("No network"); });
+  const { runId } = runs.start("Missing configuration");
+  const { report } = await runs.end(runId, { ...summary, status: "fail" });
+  assert.equal(report.status, "blocked");
+  assert.deepEqual(report.adapterSignals, []);
+  assert.ok(report.blockedReason);
+  assert.ok(report.logs.some(log => log.source === "text-client" && log.level === "error"));
 });
