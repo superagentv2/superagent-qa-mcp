@@ -8,6 +8,8 @@ export type QaMcpConfig = {
   httpPort: number;
   allowedHosts: string[];
   qaRunnerToken: string;
+  textAssistantBaseUrl: string;
+  textAssistantBearerToken: string;
 };
 
 function parseTransport(value: string | undefined): "stdio" | "http" {
@@ -35,5 +37,7 @@ export function loadConfig(): QaMcpConfig {
     httpPort: parsePort(process.env.MCP_PORT),
     allowedHosts: parseList(process.env.MCP_ALLOWED_HOSTS),
     qaRunnerToken: process.env.QA_RUNNER_TOKEN?.trim() ?? "",
+    textAssistantBaseUrl: process.env.QA_TEXT_ASSISTANT_BASE_URL?.trim() ?? "",
+    textAssistantBearerToken: process.env.QA_TEXT_ASSISTANT_BEARER_TOKEN?.trim() ?? "",
   };
 }

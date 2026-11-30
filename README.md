@@ -16,6 +16,8 @@ npm run dev
 ```env
 QA_RUNNER_URL=http://localhost:8090
 QA_RUNNER_TOKEN=
+QA_TEXT_ASSISTANT_BASE_URL=
+QA_TEXT_ASSISTANT_BEARER_TOKEN=
 MCP_TRANSPORT=stdio
 MCP_HOST=127.0.0.1
 MCP_PORT=3009
@@ -520,3 +522,32 @@ codex mcp add superagent_qa \
   --url https://back-aws-dev.superagent.estate:19814/mcp \
   --bearer-token-env-var MCP_TOKEN
 ```
+
+
+## Interactive text QA runs
+
+Set `QA_TEXT_ASSISTANT_BASE_URL` to the Django service root (not the QA runner or
+Spring backend), and `QA_TEXT_ASSISTANT_BEARER_TOKEN` to its `DJANGO_SERVICE_TOKEN`.
+These settings are independent of the existing MCP and evidence tokens.
+
+- `text_conversation_start({scenario})` returns `{runId, conversationId, state, blockedReason?}`.
+- `text_conversation_send({runId, message})` adds the user message and reply, returning the same identity plus `reply` (null when blocked). Await each turn.
+- `text_conversation_transcript({runId})` returns the identity plus `transcript: [{role, text, at}]`.
+- `text_conversation_end({runId, status: "pass"|"fail", expected, actual})` attempts Django conversation cleanup, then returns `{conversationId, report, markdown}`. Repeating end returns the original result.
+
+The adapter uses bearer-authenticated `POST /internal/text-assistant/respond/`
+and `DELETE /internal/text-assistant/conversations/{id}/`. It tests Django AI
+behavior directly; it does not test WhatsApp routing, archival, or delivery.
+Runs live only in server-process memory, including ended reports. Restarting the
+MCP loses their handles; always end runs before restart. A failed cleanup is
+reported with the conversation ID for manual recovery. No custom time limit or
+retry is imposed. Missing/invalid configuration, transport errors, invalid
+responses, and unsuccessful HTTP responses block the run, including cleanup
+errors; blocked runs can never pass. Otherwise the caller supplies the verdict.
+
+`src/qa-run/report.ts` exports `QaRunStatus`, `QaRunReport`, `QaRunReportInput`,
+`buildQaRunReport(input)`, and `renderQaRunMarkdown(report)` for both adapters.
+The JSON retains all captured transcript and trace evidence; markdown includes
+the last 12 transcript turns and up to 20 relevant logs. No independent server
+log collection is performed; logs contain request outcomes and returned Django
+trace events (with the existing evidence redaction).

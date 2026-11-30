@@ -14,9 +14,11 @@ import { errorMessage, logEvent, redactUrl, responseByteLength, withLogContext }
 import { QaRunnerClient } from "./qa-client.js";
 import { registerEvidenceTools } from "./evidence.js";
 import { registerTemplatePromotionTools } from "./template-promotion.js";
+import { registerTextTools, TextConversationRuns } from "./qa-run/text-tools.js";
 
 const config = loadConfig();
 const qa = new QaRunnerClient(config);
+const textRuns = new TextConversationRuns(config);
 
 function createQaMcpServer() {
 const server = new McpServer({
@@ -66,6 +68,7 @@ const originalTool = server.tool.bind(server) as (...args: any[]) => unknown;
 
 registerEvidenceTools(server);
 registerTemplatePromotionTools(server);
+registerTextTools(server, textRuns);
 
 const boolDefault = (value: boolean) => z.boolean().default(value);
 const intDefault = (value: number, min = 1, max = 500) =>
