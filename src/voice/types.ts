@@ -9,7 +9,7 @@ export type VoiceTurn = {
 export type VoiceCallResult = {
   callId: string;
   roomName: string;
-  status: "pass" | "fail" | "blocked";
+  status: "pass" | "fail" | "blocked" | "ended";
   blockedReason?: string;
   transcript: VoiceTurn[];
   logs: { source: string; level: string; message: string; at: string }[];

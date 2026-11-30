@@ -35,7 +35,7 @@ export function buildQaRunReport(input: QaRunReportInput): QaRunReport {
   return structuredClone({
     ...input, endedAt, durationMs: ended - started,
     status: blocked ? "blocked" : input.status,
-    ...(blocked ? { blockedReason: input.blockedReason || "Adapter could not complete the run" } : {}),
+    ...(blocked ? { blockedReason: input.blockedReason || "The client or service could not complete the run" } : {}),
     transcript: input.transcript ?? [], logs: input.logs ?? [], adapterSignals: input.adapterSignals ?? [],
   });
 }

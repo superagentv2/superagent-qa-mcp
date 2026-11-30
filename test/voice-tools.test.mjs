@@ -14,6 +14,7 @@ function fixture(options = {}) {
   let disconnected = 0;
   const client = {
     async connect() {
+      if (options.connect) return options.connect(emit);
       emit({ type: "participant", identity: "legacy", connected: true });
       emit(turn("legacy", "Hello"));
       emit({ type: "idle", identity: "legacy" });
@@ -108,8 +109,8 @@ test("send waits for complete text AND idle, not first sentence or unrelated par
   await f.calls.close();
 });
 
-test("cancellation and disconnect are blocked and cannot be changed into pass", async () => {
-  for (const mode of ["cancel", "disconnect", "error"]) {
+test("cancellation and errors are blocked and cannot be changed into pass", async () => {
+  for (const mode of ["cancel", "error"]) {
     const f = fixture({ send: async () => {} });
     const { callId } = await f.calls.start();
     const controller = new AbortController();
@@ -264,4 +265,94 @@ test("MCP close and pending-send cleanup disconnect only once", async () => {
   await f.calls.close();
   await pending;
   assert.equal(f.disconnected(), 1);
+});
+
+
+test("remote end after assistant speech resolves pending send and accepts a verdict without reconnecting cleanup", async () => {
+  const f = fixture({ send: async emit => { emit(turn("legacy", "Goodbye")); } });
+  const { callId } = await f.calls.start();
+  const pending = f.calls.send(callId, "Bye");
+  await tick();
+  f.emit({ type: "disconnect" });
+  const reply = await pending;
+  assert.equal(reply.reply, "Goodbye");
+  assert.equal(f.calls.transcript(callId).active, false);
+  assert.equal((await f.calls.send(callId, "after end")).status, "ended");
+  assert.equal(f.calls.transcript(callId).blockedReason, undefined);
+  const result = await f.calls.hangUp(callId, "pass", "goodbye", "received");
+  assert.equal(result.status, "pass");
+  assert.equal(result.expected, "goodbye");
+  assert.ok(result.endedAt);
+  assert.equal(f.disconnected(), 0);
+  assert.deepEqual(await f.calls.hangUp(callId, "fail"), result);
+});
+
+test("remote end after greeting with no new reply resolves received evidence", async () => {
+  const f = fixture({ send: async () => {} });
+  const { callId } = await f.calls.start();
+  const pending = f.calls.send(callId, "Bye");
+  await tick();
+  f.emit({ type: "disconnect" });
+  assert.equal((await pending).reply, "");
+  assert.equal((await f.calls.hangUp(callId, "fail")).status, "fail");
+  assert.equal(f.disconnected(), 0);
+});
+
+test("disconnect before any assistant speech remains blocked", async () => {
+  const f = fixture({ connect: async emit => {
+    emit({ type: "participant", identity: "legacy", connected: true });
+    emit({ type: "disconnect" });
+  } });
+  const result = await f.calls.start();
+  assert.equal(result.status, "blocked");
+  assert.match(result.blockedReason, /disconnected/);
+  assert.equal((await f.calls.hangUp(result.callId, "pass")).status, "blocked");
+});
+
+test("overlapping v2 speech is attributed immediately and handoff appears when legacy leaves", async () => {
+  const f = fixture();
+  const { callId } = await f.calls.start();
+  f.emit({ type: "participant", identity: "v2", connected: true });
+  f.emit(turn("v2", "I am ready"));
+  const before = f.calls.transcript(callId);
+  assert.equal(before.transcript.at(-1).agent, "v2");
+  assert.equal(before.transcript.at(-1).attribution, "observed-participant-replacement");
+  assert.deepEqual(before.handoffs, []);
+  f.emit({ type: "participant", identity: "legacy", connected: false });
+  const after = f.calls.transcript(callId);
+  assert.deepEqual(after.handoffs.map(h => [h.from, h.to]), [["legacy", "v2"]]);
+  assert.ok(after.logs.some(log => /inferred/.test(log.message)));
+  f.emit(turn("v2", "Next turn"));
+  assert.equal(f.calls.transcript(callId).handoffs.length, 1);
+  await f.calls.close();
+});
+
+test("start failures retain only sanitized failure categories", async () => {
+  const secret = "wss://private.invalid/?token=never-log-me";
+  const token = fixture({ tokenError: true });
+  const connect = fixture({ connect: async () => { throw new Error(secret); } });
+  const ready = fixture({ connect: async emit => { emit({ type: "error", message: "Agent unavailable" }); } });
+  const cancelled = fixture();
+  const controller = new AbortController();
+  controller.abort(new Error(secret));
+  for (const [f, category, signal] of [[token, "token_request_failed"], [connect, "livekit_connect_failed"],
+    [ready, "agent_not_ready"], [cancelled, "cancelled", controller.signal]]) {
+    const result = await f.calls.start(undefined, signal);
+    assert.equal(result.status, "blocked");
+    assert.ok(result.logs.some(log => log.message.includes(category)), category);
+    assert.doesNotMatch(JSON.stringify(result), /private.invalid|never-log-me|secret-livekit-token|rtc.invalid/);
+  }
+});
+
+test("sendText rejecting on remote end still returns received speech", async () => {
+  const f = fixture({ send: async emit => {
+    emit(turn("legacy", "Goodbye"));
+    emit({ type: "disconnect" });
+    throw new Error("Room closed");
+  } });
+  const { callId } = await f.calls.start();
+  const result = await f.calls.send(callId, "Bye");
+  assert.equal(result.reply, "Goodbye");
+  assert.equal((await f.calls.hangUp(callId, "pass")).status, "pass");
+  assert.equal(f.disconnected(), 0);
 });

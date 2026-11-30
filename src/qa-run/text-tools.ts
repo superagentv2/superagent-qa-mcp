@@ -10,13 +10,16 @@ type Verdict = { status: "pass" | "fail"; expected: string; actual: string };
 type EndResult = { conversationId: string; report: QaRunReport; markdown: string };
 type Run = Pick<QaRunReport, "runId" | "scenario" | "startedAt" | "transcript" | "logs" | "adapterSignals" | "blockedReason"> & {
   conversationId: string;
+  sessionId: string;
+  pending?: Promise<void>;
+  release?: () => void;
   busy: boolean;
   final?: EndResult;
 };
 
 class RunInputError extends Error {}
 
-/** Owned once by the server process, including across HTTP MCP sessions. */
+/** Process-wide storage; each run is owned and evicted by its MCP session. */
 export class TextConversationRuns {
   private readonly runs = new Map<string, Run>();
   private readonly baseUrl?: URL;
@@ -39,9 +42,9 @@ export class TextConversationRuns {
     }
   }
 
-  start(scenario: string) {
+  start(scenario: string, sessionId = "local") {
     if (!scenario.trim()) throw new RunInputError("Scenario must be nonempty");
-    const run: Run = { runId: randomUUID(), conversationId: randomUUID(), scenario,
+    const run: Run = { runId: randomUUID(), conversationId: randomUUID(), sessionId, scenario,
       startedAt: new Date().toISOString(), transcript: [], logs: [], adapterSignals: [], busy: false };
     if (this.configProblem) this.block(run, this.configProblem);
     this.runs.set(run.runId, run);
@@ -59,7 +62,7 @@ export class TextConversationRuns {
     if (run.final) throw new RunInputError("Conversation has ended");
     if (!message.trim()) throw new RunInputError("Message must be nonempty");
     if (run.blockedReason) return { ...this.identity(run), reply: null };
-    run.busy = true;
+    this.beginOperation(run);
     run.transcript.push({ role: "user", text: message, at: new Date().toISOString() });
     const turnId = randomUUID();
     try {
@@ -87,7 +90,7 @@ export class TextConversationRuns {
     } catch (error) {
       this.block(run, this.transportReason("Text response", error));
     } finally {
-      run.busy = false;
+      this.finishOperation(run);
     }
     return { ...this.identity(run), reply: null };
   }
@@ -99,7 +102,27 @@ export class TextConversationRuns {
     if (!["pass", "fail"].includes(verdict.status) || !verdict.expected.trim() || !verdict.actual.trim()) {
       throw new RunInputError("End requires pass or fail with nonempty expected and actual");
     }
-    run.busy = true;
+    return this.endRun(run, verdict);
+  }
+
+  async closeSession(sessionId: string): Promise<EndResult[]> {
+    const owned = [...this.runs.values()].filter(run => run.sessionId === sessionId);
+    // Evict synchronously so no new operation can race session cleanup.
+    for (const run of owned) {
+      this.runs.delete(run.runId);
+      if (!run.final) this.block(run, "session closed before end");
+    }
+    return Promise.all(owned.map(async run => {
+      // A pending POST must settle before DELETE to avoid recreating the conversation.
+      await run.pending;
+      if (run.final) return structuredClone(run.final);
+      return this.endRun(run, { status: "fail", expected: "Conversation ended explicitly",
+        actual: "session closed before end" });
+    }));
+  }
+
+  private async endRun(run: Run, verdict: Verdict): Promise<EndResult> {
+    this.beginOperation(run);
     try {
       if (!this.configProblem) {
         const response = await this.request(new URL(`internal/text-assistant/conversations/${run.conversationId}/`, this.baseUrl), {
@@ -110,14 +133,25 @@ export class TextConversationRuns {
       }
     } catch (error) {
       this.block(run, this.transportReason("Text cleanup", error));
-    } finally {
-      run.busy = false;
     }
     const report = buildQaRunReport({ runId: run.runId, channel: "text", scenario: run.scenario,
       startedAt: run.startedAt, ...verdict, blockedReason: run.blockedReason,
       transcript: run.transcript, logs: run.logs, adapterSignals: run.adapterSignals });
     run.final = { conversationId: run.conversationId, report, markdown: renderQaRunMarkdown(report) };
+    this.finishOperation(run);
     return structuredClone(run.final);
+  }
+
+  private beginOperation(run: Run) {
+    run.busy = true;
+    run.pending = new Promise(resolve => { run.release = resolve; });
+  }
+
+  private finishOperation(run: Run) {
+    run.busy = false;
+    run.release?.();
+    delete run.release;
+    delete run.pending;
   }
 
   private get(runId: string): Run {
@@ -165,23 +199,33 @@ export class TextConversationRuns {
   }
 }
 
-export function registerTextTools(server: McpServer, runs: TextConversationRuns) {
+export function registerTextTools(server: McpServer, runs: TextConversationRuns, sessionId = randomUUID()) {
+  let closed = false;
+  const previous = server.server.onclose;
+  server.server.onclose = async () => {
+    closed = true;
+    previous?.();
+    await runs.closeSession(sessionId);
+  };
   const runId = z.string().uuid();
   const nonempty = z.string().refine(value => value.trim().length > 0, "Must be nonempty");
   const call = async (action: () => unknown) => {
-    try { return result(await action()); }
+    try {
+      if (closed) throw new RunInputError("MCP session is closed");
+      return result(await action());
+    }
     catch (error) {
       return { isError: true, content: [{ type: "text" as const,
         text: error instanceof RunInputError ? error.message : "Text QA operation failed; check server logs" }] };
     }
   };
   server.tool("text_conversation_start", "Start an in-memory Django text AI QA run. Does not exercise WhatsApp delivery.",
-    { scenario: nonempty }, async ({ scenario }) => call(() => runs.start(scenario)));
-  server.tool("text_conversation_send", "Send one user message and append Django's reply. Await each send before sending another. Adapter failures block the run.",
+    { scenario: nonempty }, async ({ scenario }) => call(() => runs.start(scenario, sessionId)));
+  server.tool("text_conversation_send", "Send one user message and append Django's reply. Await each send before sending another. Client or service failures block the run.",
     { runId, message: nonempty }, async ({ runId, message }) => call(() => runs.send(runId, message)));
   server.tool("text_conversation_transcript", "Read the ordered user/assistant transcript of an active or ended text run.",
     { runId }, async ({ runId }) => call(() => runs.transcript(runId)));
-  server.tool("text_conversation_end", "Delete the Django conversation and return a QA report plus defect markdown. Supply your verdict; adapter or cleanup blockers override pass/fail. Repeated end returns the original report.",
+  server.tool("text_conversation_end", "Delete the Django conversation and return a QA report plus defect markdown. Supply your verdict; client or service failures, including cleanup blockers, override pass/fail. Repeated end returns the original report.",
     { runId, status: z.enum(["pass", "fail"]), expected: nonempty, actual: nonempty },
     async ({ runId, ...verdict }) => call(() => runs.end(runId, verdict)));
 }

@@ -146,7 +146,7 @@ test("unknown runs and empty messages are errors, and snapshots cannot mutate ru
 
 test("registered tools return JSON payloads and reject invalid verdicts", async () => {
   const registered = new Map();
-  registerTextTools({ tool(name, description, schema, callback) { registered.set(name, { schema, callback }); } },
+  registerTextTools({ server: {}, tool(name, description, schema, callback) { registered.set(name, { schema, callback }); } },
     new TextConversationRuns({}, async () => { assert.fail("No network"); }));
   assert.deepEqual([...registered.keys()], ["text_conversation_start", "text_conversation_send", "text_conversation_transcript", "text_conversation_end"]);
   const start = JSON.parse((await registered.get("text_conversation_start").callback({ scenario: "Test" })).content[0].text);
@@ -187,4 +187,129 @@ test("a text-client blocker overrides a caller fail without implying a codex-htt
   assert.deepEqual(report.adapterSignals, []);
   assert.ok(report.blockedReason);
   assert.ok(report.logs.some(log => log.source === "text-client" && log.level === "error"));
+});
+
+test("session close cleans only its open runs and evicts open and ended runs", async () => {
+  const deleted = [];
+  const runs = new TextConversationRuns(config, async (url, options) => {
+    if (options.method === "DELETE") { deleted.push(String(url)); return new Response(null, { status: 204 }); }
+    return reply();
+  });
+  const open = runs.start("Open", "session-a");
+  const ended = runs.start("Ended", "session-a");
+  const other = runs.start("Other owner", "session-b");
+  await runs.end(ended.runId, summary);
+  const closed = await runs.closeSession("session-a");
+  assert.equal(closed.length, 2);
+  const report = closed.find(item => item.report.runId === open.runId).report;
+  assert.equal(report.status, "blocked");
+  assert.equal(report.blockedReason, "session closed before end");
+  assert.equal(closed.find(item => item.report.runId === ended.runId).report.status, "pass");
+  assert.equal(deleted.length, 2);
+  assert.ok(deleted.some(url => url.endsWith(`/${open.conversationId}/`)));
+  assert.throws(() => runs.transcript(open.runId), /Unknown/);
+  assert.throws(() => runs.transcript(ended.runId), /Unknown/);
+  assert.equal(runs.transcript(other.runId).state, "active");
+  assert.deepEqual(await runs.closeSession("session-a"), []);
+});
+
+test("session close waits for pending send before DELETE and evicts immediately", async () => {
+  let finishSend;
+  const methods = [];
+  const runs = new TextConversationRuns(config, async (_url, options) => {
+    methods.push(options.method);
+    return options.method === "POST" ? new Promise(resolve => { finishSend = resolve; }) : new Response(null, { status: 204 });
+  });
+  const { runId } = runs.start("In flight", "session-a");
+  const sending = runs.send(runId, "Hello");
+  const closing = runs.closeSession("session-a");
+  assert.throws(() => runs.transcript(runId), /Unknown/);
+  assert.deepEqual(methods, ["POST"]);
+  finishSend(reply());
+  assert.equal((await sending).state, "blocked");
+  const [closed] = await closing;
+  assert.deepEqual(methods, ["POST", "DELETE"]);
+  assert.equal(closed.report.status, "blocked");
+  assert.equal(closed.report.transcript.length, 2);
+});
+
+test("session close during end blocks the verdict without duplicating DELETE", async () => {
+  let finishDelete;
+  let deletes = 0;
+  const runs = new TextConversationRuns(config, async () => {
+    deletes++;
+    return new Promise(resolve => { finishDelete = resolve; });
+  });
+  const { runId } = runs.start("Ending", "session-a");
+  const ending = runs.end(runId, summary);
+  const closing = runs.closeSession("session-a");
+  finishDelete(new Response(null, { status: 204 }));
+  assert.equal((await ending).report.status, "blocked");
+  assert.equal((await closing)[0].report.blockedReason, "session closed before end");
+  assert.equal(deletes, 1);
+});
+
+test("session close evicts runs despite cleanup failures", async () => {
+  const runs = new TextConversationRuns(config, async () => { throw new Error("private endpoint/token"); });
+  const { runId } = runs.start("Cleanup failure", "session-a");
+  const [closed] = await runs.closeSession("session-a");
+  assert.equal(closed.report.status, "blocked");
+  assert.match(closed.report.blockedReason, /session closed before end/);
+  assert.match(closed.report.blockedReason, /Text cleanup failed/);
+  assert.ok(!JSON.stringify(closed).includes("private endpoint/token"));
+  assert.throws(() => runs.transcript(runId), /Unknown/);
+});
+
+test("registered session close chains existing hooks and cleans only its text runs", async () => {
+  const runs = new TextConversationRuns(config, async () => new Response(null, { status: 204 }));
+  let previousClosed = 0;
+  const makeServer = () => ({ server: { onclose() { previousClosed++; } }, callbacks: new Map(),
+    tool(name, _description, _schema, callback) { this.callbacks.set(name, callback); } });
+  const first = makeServer();
+  const second = makeServer();
+  registerTextTools(first, runs, "session-a");
+  registerTextTools(second, runs, "session-b");
+  const start = async server => JSON.parse((await server.callbacks.get("text_conversation_start")({ scenario: "Owned" })).content[0].text);
+  const a = await start(first);
+  const b = await start(second);
+  await first.server.onclose();
+  assert.equal(previousClosed, 1);
+  assert.throws(() => runs.transcript(a.runId), /Unknown/);
+  assert.equal(runs.transcript(b.runId).state, "active");
+  assert.equal((await first.callbacks.get("text_conversation_start")({ scenario: "After close" })).isError, true);
+});
+
+test("unconfigured session close blocks and evicts without a network request", async () => {
+  const runs = new TextConversationRuns({}, async () => { assert.fail("No network without configuration"); });
+  const { runId } = runs.start("No config", "session-a");
+  const [closed] = await runs.closeSession("session-a");
+  assert.equal(closed.report.status, "blocked");
+  assert.match(closed.report.blockedReason, /session closed before end/);
+  assert.throws(() => runs.transcript(runId), /Unknown/);
+});
+
+test("in-memory MCP transport close triggers text cleanup and preserves the voice close hook", async () => {
+  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const { registerVoiceTools } = await import("../dist/voice/voice-tools.js");
+  const deleted = [];
+  const runs = new TextConversationRuns(config, async (url, options) => {
+    assert.equal(options.method, "DELETE");
+    deleted.push(String(url));
+    return new Response(null, { status: 204 });
+  });
+  const server = new McpServer({ name: "session-lifecycle-test", version: "1" });
+  registerTextTools(server, runs, "in-memory-session");
+  let voiceClosed = 0;
+  registerVoiceTools(server, { async close() { voiceClosed++; } });
+  const client = new Client({ name: "test-client", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const start = JSON.parse((await client.callTool({ name: "text_conversation_start", arguments: { scenario: "Close me" } })).content[0].text);
+  await client.close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(voiceClosed, 1);
+  assert.deepEqual(deleted, [`https://django.example/internal/text-assistant/conversations/${start.conversationId}/`]);
+  assert.throws(() => runs.transcript(start.runId), /Unknown/);
 });
