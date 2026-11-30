@@ -14,29 +14,31 @@ environment argument.
 
 In practice, text is DEV-only (STAGING is intentionally unconfigured and returns `blocked`); voice supports DEV and STAGING (production).
 
-End every started conversation with `text_conversation_end` or
-`voice_call_hang_up`, including blocked results with an ID. Successful cleanup
-returns `state: "ended"`; service or cleanup failures return `state: "blocked"`
-with a short `blockedReason`. Inspect that state rather than assuming a successful
-MCP request means cleanup succeeded. Do not rely on session shutdown for routine
-cleanup. These tools return conversation state and content without assessing it.
+End every started run or call with `text_conversation_end` or
+`voice_call_hang_up`, including blocked results with an ID. Successful completion
+returns `state: "ended"`; prior service failures or voice disconnect failures
+return `state: "blocked"` with a short `blockedReason`. Inspect that state rather
+than assuming a successful MCP request means the interaction succeeded. Text end
+releases the local run; voice hang-up disconnects the call. These tools return
+interaction state and content without assessing it.
 
 ## Text: Django internal API only
 
 These tools POST to Django's `internal/text-assistant/respond/` API. They exercise
 Django AI/tool behavior, **not WhatsApp delivery** or the WhatsApp transport.
-Text conversations are in memory; IDs are unavailable after server restart or
-owning MCP session cleanup. Await each send before another send or end.
+Local text runs and their captured transcripts are in memory; run IDs are
+unavailable after server restart or owning MCP session cleanup. The server-side
+conversation and history persist across runs on the configured connection, like
+a real user's chat. Await each send before another send or end.
 
 `conversationId` is the configured WhatsApp connection UUID used by Spring to
 resolve the owner for document tools: `QA_TEXT_CONNECTION_ID_DEV` or
 `QA_TEXT_CONNECTION_ID_STAGING`, with `QA_TEXT_CONNECTION_ID` as a DEV-only fallback.
 Missing or invalid UUID configuration blocks start. Only one open run per connection
 is allowed in this server process, across MCP sessions. A blocked second start names
-the open run ID; end that run first. Ending or session cleanup uses DELETE to reset
-Django's conversation state and releases the connection when cleanup finishes,
-including when cleanup fails.
-A rejected second run never deletes the open run's conversation.
+the open run ID; end that run first. End releases the local run and its connection
+reservation. Session closure releases its runs locally. Neither operation sends
+HTTP requests or clears the Django conversation or its history.
 
 | Tool | Parameters | Return payload |
 | --- | --- | --- |
@@ -46,10 +48,11 @@ A rejected second run never deletes the open run's conversation.
 | `text_conversation_end` | Required UUID `runId` only. | `runId`, `environment`, `state`, `transcript`, `logs`, optional `blockedReason`. Repeated end returns the original result. |
 
 Transcript turns contain `role` (`user` or `assistant`), `text`, and `at`.
-End deletes the Django conversation. Missing configuration skips the DELETE and
-preserves the blocker. The local transcript remains readable until session cleanup.
-Closing the MCP session blocks unfinished conversations, waits for pending
-operations before deletion, and evicts that session's conversations.
+End preserves prior blockers and returns the captured transcript, which remains
+readable until session cleanup. Closing the MCP session marks unfinished runs
+blocked with `session closed before end`, waits for pending operations, releases
+connection reservations, and evicts that session's local runs without sending HTTP
+requests. Django conversation history remains available to subsequent runs.
 
 ## Voice: ordinary call with possible legacy-to-v2 handoff
 

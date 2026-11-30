@@ -575,26 +575,28 @@ probe connectivity or validate credentials.
 - `text_conversation_start({scenario, environment?})` returns `{runId, conversationId, environment, state, blockedReason?}`.
 - `text_conversation_send({runId, message})` adds the user message and reply, returning the same identity plus `reply` (null when blocked). Await each turn.
 - `text_conversation_transcript({runId})` returns the identity plus `transcript: [{role, text, at}]`.
-- `text_conversation_end({runId})` deletes the Django conversation and returns `{runId, environment, state, transcript, logs, blockedReason?}`. Repeating end returns the original result.
+- `text_conversation_end({runId})` releases the local run and returns `{runId, environment, state, transcript, logs, blockedReason?}`. Repeating end returns the original result.
 
 `conversationId` is the configured WhatsApp connection UUID, which Spring uses to
 resolve its owner for document tools. Missing or invalid `QA_TEXT_CONNECTION_ID_DEV`
 or `QA_TEXT_CONNECTION_ID_STAGING` blocks start; `QA_TEXT_CONNECTION_ID` is a DEV-only
 fallback. Only one open run may use a connection in this server process, across MCP
 sessions. A second start is blocked with the owning run ID; end that run first.
-End or MCP session closure uses DELETE to reset Django's conversation state and
-releases the connection after cleanup finishes, including when cleanup fails.
+End releases the local run and its connection reservation. The Django conversation
+and history persist across runs on that connection, like a real user's chat.
+MCP session closure releases its runs locally without sending HTTP requests.
 
-The adapter uses bearer-authenticated `POST /internal/text-assistant/respond/`
-and `DELETE /internal/text-assistant/conversations/{id}/`. It tests Django AI
-behavior directly; it does not test WhatsApp routing, archival, or delivery.
-Runs live only in server-process memory. Session closure cleans up unfinished
-conversations and evicts that session's runs; restarting the MCP loses their handles.
-No custom time limit is imposed. DELETE retries once on a transport error, never
-on an HTTP failure. Missing/invalid configuration, transport
-errors, invalid responses, and unsuccessful HTTP responses return `blocked` with
-a short `blockedReason`. End returns `ended` after successful cleanup, or `blocked`
-when a failure occurred; repeated end returns the same result.
+The adapter sends messages with bearer-authenticated
+`POST /internal/text-assistant/respond/`. It tests Django AI behavior directly;
+it does not test WhatsApp routing, archival, or delivery. End and session closure
+preserve the server-side conversation and history.
+Local runs and their captured transcripts live only in server-process memory.
+Session closure waits for pending operations, marks unfinished runs blocked with
+`session closed before end`, and evicts that session's runs; restarting the MCP
+loses their handles. No custom time limit is imposed. Missing/invalid configuration,
+transport errors, invalid responses, and unsuccessful HTTP responses return
+`blocked` with a short `blockedReason`. End returns `ended`, or `blocked` when a
+prior failure occurred; repeated end returns the same result.
 
 End results contain the captured transcript once and the latest 20 log entries.
 Each log has `source`, `level`, `message`, and `at`; messages are single lines capped

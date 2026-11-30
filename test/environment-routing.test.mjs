@@ -47,13 +47,14 @@ function voice(config = loadVoiceConfig) {
   return { calls, requests, connections };
 }
 
-test("text defaults to DEV; interleaved STAGING stays bound through send, transcript, end and session cleanup", async t => {
+test("text defaults to DEV; interleaved STAGING stays bound through send, transcript, end and local session cleanup", async t => {
   environment(t, settings);
   const config = loadConfig();
   const requests = [];
   const runs = new TextConversationRuns(config, async (url, init) => {
     requests.push({ url: String(url), ...init });
-    return init.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ text: "Reply" });
+    assert.equal(init.method, "POST", "end and session close must not send HTTP requests");
+    return Response.json({ text: "Reply" });
   });
   const dev = runs.start("Default", "session");
   const staging = runs.start("Explicit", "session", "STAGING");
@@ -72,12 +73,12 @@ test("text defaults to DEV; interleaved STAGING stays bound through send, transc
   assert.equal(runs.transcript(staging.runId).environment, "STAGING");
   const end = await runs.end(staging.runId);
   assert.equal(end.environment, "STAGING");
+  assert.equal(end.state, "ended");
   assert.deepEqual(await runs.end(staging.runId), end);
   const closed = await runs.closeSession("session");
   assert.equal(closed.find(item => item.runId === dev.runId).environment, "DEV");
   assert.deepEqual(requests.map(r => [new URL(r.url).hostname, r.headers.Authorization, r.method]), [
     ["staging.invalid", "Bearer STAGING-1", "POST"], ["dev.invalid", "Bearer DEV-1", "POST"],
-    ["staging.invalid", "Bearer STAGING-1", "DELETE"], ["dev.invalid", "Bearer DEV-1", "DELETE"],
   ]);
 });
 
