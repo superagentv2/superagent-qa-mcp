@@ -137,42 +137,18 @@ export class TextConversationRuns {
       if (!run.final) this.block(run, "session closed before end");
     }
     return Promise.all(owned.map(async run => {
-      // A pending POST must settle before DELETE to avoid recreating the conversation.
+      // Keep the connection reserved until its pending POST settles.
       await run.pending;
       if (run.final) return structuredClone(run.final);
       return this.endRun(run);
     }));
   }
 
-  private async endRun(run: Run): Promise<EndResult> {
-    this.beginOperation(run);
-    try {
-      if (this.connections.get(run.conversationId) === run.runId) {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          let response: Response;
-          try {
-            response = await this.request(new URL(`internal/text-assistant/conversations/${run.conversationId}/`, run.binding.baseUrl), {
-              method: "DELETE", redirect: "error", headers: { Authorization: `Bearer ${run.binding.token}` },
-            });
-          } catch (error) {
-            if (attempt === 1) throw error;
-            this.log(run, "warn", "Text cleanup transport error; retrying DELETE once");
-            continue;
-          }
-          this.log(run, "info", `Cleanup HTTP ${response.status}; conversation_id=${run.conversationId}`);
-          if (!response.ok) this.block(run, `Text cleanup failed with HTTP ${response.status}; conversation_id=${run.conversationId}`);
-          break;
-        }
-      }
-    } catch (error) {
-      this.block(run, this.transportReason("Text cleanup", error));
-    }
-    // Hold ownership through DELETE (including its retry), even after session eviction.
+  private endRun(run: Run): EndResult {
     if (this.connections.get(run.conversationId) === run.runId) this.connections.delete(run.conversationId);
     run.final = structuredClone({ runId: run.runId, environment: run.environment,
       state: run.blockedReason ? "blocked" : "ended", transcript: run.transcript, logs: run.logs,
       ...(run.blockedReason ? { blockedReason: run.blockedReason } : {}) });
-    this.finishOperation(run);
     return structuredClone(run.final);
   }
 
@@ -263,6 +239,6 @@ export function registerTextTools(server: McpServer, runs: TextConversationRuns,
     { runId, message: nonempty }, async ({ runId, message }) => call(() => runs.send(runId, message)));
   server.tool("text_conversation_transcript", "Read the ordered user/assistant conversation transcript.",
     { runId }, async ({ runId }) => call(() => runs.transcript(runId)));
-  server.tool("text_conversation_end", "End the Django conversation and return its state, transcript, and short logs. Repeated end returns the same result.",
+  server.tool("text_conversation_end", "End the run and return its transcript and short logs; the connection's conversation stays open.",
     { runId }, async ({ runId }) => call(() => runs.end(runId)));
 }
