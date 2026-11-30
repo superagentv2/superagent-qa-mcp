@@ -12,6 +12,8 @@ unconfigured: report the resulting `blockedReason`, never silently retry in DEV.
 The environment is bound at start; subsequent tools take the ID, not an
 environment argument.
 
+In practice, text is DEV-only (STAGING is intentionally unconfigured and returns `blocked`); voice supports DEV and STAGING (production).
+
 The caller evaluates the scenario and supplies `status: "pass" | "fail"` with
 expected and actual behavior at the end. The tools do not decide correctness.
 Use `pass` only when evidence satisfies the expectation; use `fail` for an
