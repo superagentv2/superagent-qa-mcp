@@ -24,7 +24,7 @@ function fixture(options = {}) {
       emit(turn("legacy", "Reply"));
       emit({ type: "idle", identity: "legacy" });
     },
-    async disconnect() { disconnected++; emit({ type: "disconnect" }); },
+    async disconnect() { disconnected++; if (options.disconnectError) throw new Error("secret cleanup error"); emit({ type: "disconnect" }); },
   };
   const request = async (url, init) => {
     requests.push({ url, ...init });
@@ -32,14 +32,13 @@ function fixture(options = {}) {
       if (options.tokenError) return new Response("secret backend detail", { status: 401 });
       return Response.json({ token: "secret-livekit-token", url: "wss://rtc.invalid", roomName: "room-123" });
     }
-    if (options.finalError) return new Response("Forbidden", { status: 403 });
-    return Response.json({ transcript: "Persisted transcript" });
+    assert.fail("Only the token endpoint should be requested");
   };
   const calls = new VoiceCallManager(options.config ?? config, async cb => { emit = cb; return client; }, request);
   return { calls, requests, client, emit: event => emit(event), disconnected: () => disconnected };
 }
 
-test("ordinary call uses API key and only the web payload; result preserves transcript and caller verdict", async () => {
+test("ordinary call uses API key and only the web payload; hang-up returns only interaction evidence", async () => {
   const f = fixture();
   const started = await f.calls.start("lease smoke");
   assert.equal(started.greeting, "Hello");
@@ -48,17 +47,14 @@ test("ordinary call uses API key and only the web payload; result preserves tran
   assert.equal(f.requests[0].headers.Authorization, undefined);
   const response = await f.calls.send(started.callId, "I need a lease");
   assert.equal(response.reply, "Reply");
-  const result = await f.calls.hangUp(started.callId, "pass", "reply", "received");
-  assert.equal(result.status, "pass");
-  assert.equal(result.finalTranscript, "Persisted transcript");
-  assert.equal(result.expected, "reply");
-  assert.equal(result.actual, "received");
-  assert.ok(result.startedAt && result.endedAt);
+  const result = await f.calls.hangUp(started.callId);
+  assert.equal(result.state, "ended");
+  assert.deepEqual(Object.keys(result).sort(), ["callId", "environment", "logs", "state", "transcript"]);
   assert.deepEqual(result.transcript.map(t => t.role), ["assistant", "user", "assistant"]);
   assert.equal(result.transcript[0].agent, "legacy");
   assert.equal(f.disconnected(), 1);
-  assert.equal(f.requests[1].url, "https://spring.invalid/api/v1/admin/voice-sessions/by-room/room-123");
-  assert.deepEqual(await f.calls.hangUp(started.callId, "fail"), result);
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(await f.calls.hangUp(started.callId), result);
   assert.doesNotMatch(JSON.stringify(result), /secret-test-key|secret-livekit-token/);
 });
 
@@ -77,7 +73,7 @@ test("caller stays in same room through handoff; replacement turns have identity
   assert.ok(reply.handoffs[0].at);
   assert.equal(f.requests.length, 1);
   assert.equal(f.disconnected(), 0);
-  await f.calls.hangUp(start.callId, "pass");
+  await f.calls.hangUp(start.callId);
 });
 
 test("joining v2 candidate alone does not claim a successful handoff", async () => {
@@ -109,7 +105,7 @@ test("send waits for complete text AND idle, not first sentence or unrelated par
   await f.calls.close();
 });
 
-test("cancellation and errors are blocked and cannot be changed into pass", async () => {
+test("cancellation and errors remain blocked on hang-up", async () => {
   for (const mode of ["cancel", "error"]) {
     const f = fixture({ send: async () => {} });
     const { callId } = await f.calls.start();
@@ -121,12 +117,12 @@ test("cancellation and errors are blocked and cannot be changed into pass", asyn
     const result = await pending;
     assert.equal(result.status, "blocked");
     assert.ok(result.blockedReason);
-    assert.equal((await f.calls.hangUp(callId, "pass")).status, "blocked");
+    assert.equal((await f.calls.hangUp(callId)).state, "blocked");
     assert.equal(f.disconnected(), 1);
   }
 });
 
-test("config/auth failure is blocked and redacts server body; optional Spring evidence failure retains live evidence", async () => {
+test("config/auth failure is blocked and redacts server body", async () => {
   const noConfig = fixture({ config: { ...config, apiKey: "" } });
   assert.equal((await noConfig.calls.start()).status, "blocked");
   assert.equal(noConfig.requests.length, 0);
@@ -135,11 +131,7 @@ test("config/auth failure is blocked and redacts server body; optional Spring ev
   assert.equal(result.status, "blocked");
   assert.match(result.blockedReason, /HTTP 401/);
   assert.doesNotMatch(JSON.stringify(result), /secret backend detail/);
-  const optional = fixture({ finalError: true });
-  const { callId } = await optional.calls.start();
-  const ended = await optional.calls.hangUp(callId, "fail");
-  assert.equal(ended.status, "fail");
-  assert.ok(ended.logs.some(log => log.level === "warn"));
+
 });
 
 test("one operation per call; call IDs are scoped to manager; close cleans active call", async () => {
@@ -223,6 +215,7 @@ test("tool surface has only requested inputs and cleanup on MCP close", async ()
   assert.deepEqual([...registered.keys()], ["voice_call_start", "voice_call_send_text", "voice_call_transcript", "voice_call_hang_up"]);
   assert.deepEqual(Object.keys(registered.get("voice_call_start").schema), ["scenario", "environment"]);
   assert.deepEqual(Object.keys(registered.get("voice_call_send_text").schema), ["callId", "text"]);
+  assert.deepEqual(Object.keys(registered.get("voice_call_hang_up").schema), ["callId"]);
   const result = await registered.get("voice_call_start").callback({}, { signal: new AbortController().signal });
   assert.ok(JSON.parse(result.content[0].text).callId);
   server.server.onclose();
@@ -268,7 +261,7 @@ test("MCP close and pending-send cleanup disconnect only once", async () => {
 });
 
 
-test("remote end after assistant speech resolves pending send and accepts a verdict without reconnecting cleanup", async () => {
+test("remote end after assistant speech resolves pending send and ends without a second disconnect", async () => {
   const f = fixture({ send: async emit => { emit(turn("legacy", "Goodbye")); } });
   const { callId } = await f.calls.start();
   const pending = f.calls.send(callId, "Bye");
@@ -279,12 +272,10 @@ test("remote end after assistant speech resolves pending send and accepts a verd
   assert.equal(f.calls.transcript(callId).active, false);
   assert.equal((await f.calls.send(callId, "after end")).status, "ended");
   assert.equal(f.calls.transcript(callId).blockedReason, undefined);
-  const result = await f.calls.hangUp(callId, "pass", "goodbye", "received");
-  assert.equal(result.status, "pass");
-  assert.equal(result.expected, "goodbye");
-  assert.ok(result.endedAt);
+  const result = await f.calls.hangUp(callId);
+  assert.equal(result.state, "ended");
   assert.equal(f.disconnected(), 0);
-  assert.deepEqual(await f.calls.hangUp(callId, "fail"), result);
+  assert.deepEqual(await f.calls.hangUp(callId), result);
 });
 
 test("remote end after greeting with no new reply resolves received evidence", async () => {
@@ -294,7 +285,7 @@ test("remote end after greeting with no new reply resolves received evidence", a
   await tick();
   f.emit({ type: "disconnect" });
   assert.equal((await pending).reply, "");
-  assert.equal((await f.calls.hangUp(callId, "fail")).status, "fail");
+  assert.equal((await f.calls.hangUp(callId)).state, "ended");
   assert.equal(f.disconnected(), 0);
 });
 
@@ -306,7 +297,7 @@ test("disconnect before any assistant speech remains blocked", async () => {
   const result = await f.calls.start();
   assert.equal(result.status, "blocked");
   assert.match(result.blockedReason, /disconnected/);
-  assert.equal((await f.calls.hangUp(result.callId, "pass")).status, "blocked");
+  assert.equal((await f.calls.hangUp(result.callId)).state, "blocked");
 });
 
 test("overlapping v2 speech is attributed immediately and handoff appears when legacy leaves", async () => {
@@ -353,6 +344,78 @@ test("sendText rejecting on remote end still returns received speech", async () 
   const { callId } = await f.calls.start();
   const result = await f.calls.send(callId, "Bye");
   assert.equal(result.reply, "Goodbye");
-  assert.equal((await f.calls.hangUp(callId, "pass")).status, "pass");
+  assert.equal((await f.calls.hangUp(callId)).state, "ended");
   assert.equal(f.disconnected(), 0);
+});
+
+
+test("intentional hang-up without assistant speech succeeds", async () => {
+  const f = fixture({ connect: async emit => {
+    emit({ type: "participant", identity: "legacy", connected: true });
+    emit({ type: "idle", identity: "legacy" });
+  } });
+  const { callId } = await f.calls.start();
+  const result = await f.calls.hangUp(callId);
+  assert.equal(result.state, "ended");
+  assert.deepEqual(result.transcript, []);
+  assert.deepEqual(Object.keys(result).sort(), ["callId", "environment", "logs", "state", "transcript"]);
+});
+
+test("intentional hang-up releases a pending send without adding a blocker", async () => {
+  const f = fixture({ send: async () => {} });
+  const { callId } = await f.calls.start();
+  const pending = f.calls.send(callId, "Waiting");
+  await tick();
+  const result = await f.calls.hangUp(callId);
+  assert.equal(result.state, "ended");
+  assert.equal((await pending).reply, "");
+  assert.equal((await f.calls.hangUp(callId)).state, "ended");
+});
+
+test("cleanup failure returns a short blocker and only interaction keys", async () => {
+  const f = fixture({ disconnectError: true });
+  const { callId } = await f.calls.start();
+  const result = await f.calls.hangUp(callId);
+  assert.equal(result.state, "blocked");
+  assert.match(result.blockedReason, /disconnect failed/);
+  assert.deepEqual(Object.keys(result).sort(), ["blockedReason", "callId", "environment", "logs", "state", "transcript"]);
+  assert.doesNotMatch(JSON.stringify(result), /secret cleanup error/);
+});
+
+test("voice results retain at most 20 capped logs and stay below the result budget", async () => {
+  const f = fixture();
+  const { callId } = await f.calls.start("scenario".repeat(10000));
+  for (let index = 0; index < 40; index++) {
+    f.emit({ type: "error", message: `${index}:` + "huge-log-message".repeat(10000) });
+  }
+  const sent = await f.calls.send(callId, "Hello");
+  const transcript = f.calls.transcript(callId);
+  const ended = await f.calls.hangUp(callId);
+  for (const result of [sent, transcript, ended]) {
+    assert.equal(result.logs.length, 20);
+    assert.ok(result.logs.every(log => log.message.length <= 500));
+    assert.ok(result.blockedReason.length <= 500);
+    assert.ok(JSON.stringify(result).length < 20000, JSON.stringify(result).length);
+  }
+  assert.match(ended.logs[0].message, /^20:/);
+  console.log(`voice end result budget: ${JSON.stringify(ended).length} characters`);
+});
+
+test("hang-up tool takes only callId and marks cleanup failures as tool errors", async () => {
+  for (const disconnectError of [false, true]) {
+    const registered = new Map();
+    const server = { server: {}, tool: (name, description, schema, callback) => registered.set(name, { schema, callback }) };
+    const f = fixture({ disconnectError });
+    registerVoiceTools(server, f.calls);
+    const { callId } = await f.calls.start();
+    const tool = registered.get("voice_call_hang_up");
+    assert.deepEqual(Object.keys(tool.schema), ["callId"]);
+    const response = await tool.callback({ callId });
+    const result = JSON.parse(response.content[0].text);
+    assert.equal(result.state, disconnectError ? "blocked" : "ended");
+    assert.equal(Boolean(response.isError), disconnectError);
+    assert.deepEqual(Object.keys(result).sort(), disconnectError
+      ? ["blockedReason", "callId", "environment", "logs", "state", "transcript"]
+      : ["callId", "environment", "logs", "state", "transcript"]);
+  }
 });

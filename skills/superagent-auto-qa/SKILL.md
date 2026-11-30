@@ -390,8 +390,9 @@ combined with AND, not OR.
 
 Load only the reference needed:
 
-- `references/interactive-run-tools.md`: interactive text/voice runs, environment
-  selection, caller verdicts, blocked results, handoff evidence, and cleanup.
+- `references/interactive-run-tools.md`: interactive text/voice conversations,
+  environment selection, and ID-only end/hang-up tools returning state, transcript,
+  and short logs; includes blocked reasons, handoff evidence, and cleanup.
 - `references/test-types-and-yaml.md`: YAML shape, metadata, snapshot recipe
   schema/capture targets/statuses, assertions, and test-type differences.
 - `references/authoring-workflow.md`: authoring without codebase access,

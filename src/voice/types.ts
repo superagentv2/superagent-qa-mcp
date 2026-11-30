@@ -1,4 +1,5 @@
 import type { Environment } from "../config.js";
+import type { InteractionLog } from "../qa-run/logs.js";
 
 export type VoiceTurn = {
   role: "user" | "assistant";
@@ -12,16 +13,21 @@ export type VoiceCallResult = {
   callId: string;
   environment: Environment;
   roomName: string;
-  status: "pass" | "fail" | "blocked" | "ended";
+  status: "blocked" | "ended";
   blockedReason?: string;
   transcript: VoiceTurn[];
-  logs: { source: string; level: string; message: string; at: string }[];
+  logs: InteractionLog[];
   handoffs: { at: string; from: string; to: string; agent: "v2"; evidence: "observed-participant-replacement" }[];
   startedAt: string;
   endedAt: string;
-  expected?: string;
-  actual?: string;
-  finalTranscript?: string;
+};
+export type VoiceEndResult = {
+  callId: string;
+  environment: Environment;
+  state: "ended" | "blocked";
+  transcript: VoiceTurn[];
+  logs: InteractionLog[];
+  blockedReason?: string;
 };
 export type VoiceConfig = {
   backendUrl: string;

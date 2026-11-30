@@ -541,7 +541,7 @@ codex mcp add superagent_qa \
 ```
 
 
-## Interactive text QA runs
+## Interactive text conversations
 
 Both start tools accept optional `environment: "DEV" | "STAGING"`, defaulting to
 `"DEV"`. **STAGING carries production data.** A run/call stays bound to its selected
@@ -572,25 +572,25 @@ probe connectivity or validate credentials.
 - `text_conversation_start({scenario, environment?})` returns `{runId, conversationId, environment, state, blockedReason?}`.
 - `text_conversation_send({runId, message})` adds the user message and reply, returning the same identity plus `reply` (null when blocked). Await each turn.
 - `text_conversation_transcript({runId})` returns the identity plus `transcript: [{role, text, at}]`.
-- `text_conversation_end({runId, status: "pass"|"fail", expected, actual})` attempts Django conversation cleanup, then returns `{conversationId, report, markdown}`. Repeating end returns the original result.
+- `text_conversation_end({runId})` deletes the Django conversation and returns `{runId, environment, state, transcript, logs, blockedReason?}`. Repeating end returns the original result.
 
 The adapter uses bearer-authenticated `POST /internal/text-assistant/respond/`
 and `DELETE /internal/text-assistant/conversations/{id}/`. It tests Django AI
 behavior directly; it does not test WhatsApp routing, archival, or delivery.
-Runs live only in server-process memory, including ended reports. Restarting the
-MCP loses their handles; always end runs before restart. A failed cleanup is
-reported with the conversation ID for manual recovery. No custom time limit or
-retry is imposed. Missing/invalid configuration, transport errors, invalid
-responses, and unsuccessful HTTP responses block the run, including cleanup
-errors; blocked runs can never pass. Otherwise the caller supplies the verdict.
+Runs live only in server-process memory. Session closure cleans up unfinished
+conversations and evicts that session's runs; restarting the MCP loses their handles.
+No custom time limit or retry is imposed. Missing/invalid configuration, transport
+errors, invalid responses, and unsuccessful HTTP responses return `blocked` with
+a short `blockedReason`. End returns `ended` after successful cleanup, or `blocked`
+when a failure occurred; repeated end returns the same result.
 
-`src/qa-run/report.ts` exports `QaRunStatus`, `QaRunReport`, `QaRunReportInput`,
-`buildQaRunReport(input)`, and `renderQaRunMarkdown(report)` for both adapters.
-The JSON report and markdown include the bound `environment`.
-The JSON retains all captured transcript and trace evidence; markdown includes
-the last 12 transcript turns and up to 20 relevant logs. No independent server
-log collection is performed; logs contain request outcomes and returned Django
-trace events (with the existing evidence redaction).
+End results contain the captured transcript once and the latest 20 log entries.
+Each log has `source`, `level`, `message`, and `at`; messages are single lines capped
+at 500 characters, including an `…[truncated N chars]` marker when needed. Django
+trace events contribute only kind/name and timestamp, never nested event data,
+prompts, or tool results. The same log limits apply to voice and to any send or
+transcript response that includes logs. Transcript turns remain intact.
+
 ## Ordinary voice calls (legacy → v2)
 
 Configure the per-environment `QA_VOICE_BACKEND_URL_DEV` / `_STAGING` (Spring API
@@ -603,15 +603,15 @@ No Clerk token or LiveKit administrative credentials are needed.
 - `voice_call_start({scenario?, environment?})` → `{callId, roomName, environment, greeting?}` after agent readiness.
 - `voice_call_send_text({callId, text})` → `{reply, turns, handoffs, ...}` after completed transcription streams and the replying agent's listening state.
 - `voice_call_transcript({callId})` → captured turns, logs, handoffs, bound environment, and active state.
-- `voice_call_hang_up({callId, status: "pass" | "fail", expected?, actual?})` → `VoiceCallResult`, including the bound `environment`.
+- `voice_call_hang_up({callId})` → `{callId, environment, state, transcript, logs, blockedReason?}`.
 
 Only one call is active per MCP session; its call IDs cannot be used from another
 session. Hang up before opening another call. Transcript data is in memory for the
 MCP session. Closing the session disconnects its active call. No call-duration or
 reply timeout is added: existing service/SDK/client timeouts and MCP cancellation
-still apply. Cancellation or transport/evidence failures produce `blocked`, even
-if a subsequent hang-up requests `pass`. Pass/fail is the caller's assessment,
-not an automatic correctness evaluation.
+still apply. Cancellation, transport, or cleanup failures produce `blocked` with
+a short reason. Successful hang-up returns `ended`; it does not require an
+assistant reply. A remote hang-up after assistant speech can also be ended normally.
 
 Calls use exactly `{userId, participantName: "User", timeZone}` at
 `POST /v1/livekit/token`. The initial worker is legacy. Its normal natural-language
@@ -631,11 +631,10 @@ observable by the caller. An unusual worker restart can resemble replacement;
 consult server traces for authoritative confirmation. The legacy service must have
 its existing `NEW_VOICE_HANDOFF_ENABLED` deployment flag enabled for handoff.
 
-On hang-up, the client disconnects and makes one best-effort authenticated read of
-`/v1/admin/voice-sessions/by-room/{roomName}`. `finalTranscript`, if present, is that
-Spring snapshot, not proof that asynchronous call-ended persistence has finished.
-Unavailable Spring evidence is logged; the live, attributed transcript is retained.
-Tokens and raw HTTP response/error bodies are never included in results.
+On hang-up, the client disconnects and returns the captured live transcript and
+short logs. It does not fetch a second Spring transcript snapshot. Repeated hang-up
+returns the same result. Tokens and raw HTTP response/error bodies are never
+included in results.
 
 ### Manual DEV smoke call (not run by automated tests)
 
@@ -652,8 +651,7 @@ try {
   console.log(JSON.stringify(call, null, 2));
   if (call.status !== 'blocked') {
     console.log(JSON.stringify(await calls.send(call.callId, 'I would like to prepare a residential lease.'), null, 2));
-    console.log(JSON.stringify(await calls.hangUp(call.callId, 'fail',
-      'Manual review of reply and observed handoff', 'Unassessed smoke call; inspect transcript'), null, 2));
+    console.log(JSON.stringify(await calls.hangUp(call.callId), null, 2));
   }
 } finally {
   await calls.close();
@@ -663,8 +661,7 @@ try {
 JS
 ```
 
-The smoke command deliberately records `fail` pending human assessment. An initial
-legacy transfer announcement may complete the send before v2 speaks; use
+An initial legacy transfer announcement may complete the send before v2 speaks; use
 `voice_call_transcript` during an interactive MCP call to observe the later handoff.
 The command can create normal call/business records through the existing agents;
 run only against an approved QA user. Tests use mocked HTTP and LiveKit exclusively.

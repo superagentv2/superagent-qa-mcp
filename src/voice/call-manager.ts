@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { appendLog, capLogMessage } from "../qa-run/logs.js";
 import type { Environment } from "../config.js";
 import { createNodeVoiceClient } from "./livekit-client.js";
 import { VoiceSpringClient } from "./spring-client.js";
-import type { VoiceCallResult, VoiceClient, VoiceClientFactory, VoiceConfig, VoiceEvent, VoiceTurn } from "./types.js";
+import type { VoiceCallResult, VoiceEndResult, VoiceClient, VoiceClientFactory, VoiceConfig, VoiceEvent, VoiceTurn } from "./types.js";
 
 type Call = {
   result: VoiceCallResult;
@@ -14,6 +15,7 @@ type Call = {
   replacements: Set<string>;
   remoteEnded?: boolean;
   finalized?: boolean;
+  ending?: boolean;
   departed: Set<string>;
   idle: Set<string>;
   listeners: Set<() => void>;
@@ -27,11 +29,11 @@ export class VoiceCallManager {
     private factory: VoiceClientFactory = createNodeVoiceClient, private request: typeof fetch = fetch) {}
 
   private log(call: Call, message: string, level = "info", source = "qa-client") {
-    call.result.logs.push({ source, level, message, at: now() });
+    appendLog(call.result.logs, { source, level, message, at: now() });
   }
   private notify(call: Call) { for (const listener of call.listeners) listener(); }
   private blocked(call: Call, reason: string) {
-    call.result.blockedReason ??= reason;
+    call.result.blockedReason ??= capLogMessage(reason);
     call.result.status = "blocked";
     this.log(call, reason, "error");
     this.notify(call);
@@ -86,7 +88,7 @@ export class VoiceCallManager {
       const check = () => {
         const reason = signal?.aborted ? "Voice operation cancelled" : call.result.blockedReason;
         if (reason) { cleanup(); reject(new Error(reason)); }
-        else if (call.remoteEnded || ready()) { cleanup(); resolve(); }
+        else if (call.remoteEnded || call.ending || ready()) { cleanup(); resolve(); }
         else if (!call.active) { cleanup(); reject(new Error("Call ended")); }
       };
       call.listeners.add(check);
@@ -178,7 +180,7 @@ export class VoiceCallManager {
       await this.wait(call, () => replies().some(turn => call.idle.has(turn.agentIdentity!)), signal);
       return response();
     } catch {
-      if (call.remoteEnded && !call.result.blockedReason && !signal?.aborted) return response();
+      if ((call.remoteEnded || call.ending) && !call.result.blockedReason && !signal?.aborted) return response();
       this.blocked(call, "Voice reply failed, was cancelled, or the call ended before completion");
       await this.disconnect(call);
       return structuredClone(call.result);
@@ -190,24 +192,18 @@ export class VoiceCallManager {
       transcript: call.result.transcript, handoffs: call.result.handoffs, logs: call.result.logs,
       blockedReason: call.result.blockedReason });
   }
-  async hangUp(callId: string, status: "pass" | "fail", expected?: string, actual?: string, signal?: AbortSignal): Promise<VoiceCallResult> {
+  async hangUp(callId: string): Promise<VoiceEndResult> {
     const call = this.get(callId);
-    if (call.finalized || call.result.endedAt && !call.remoteEnded) return structuredClone(call.result);
-    if (call.busy && !call.remoteEnded) this.blocked(call, "Call hung up while an operation was incomplete");
-    if (!call.result.transcript.some(turn => turn.role === "assistant")) this.blocked(call, "No assistant transcript captured");
-    call.result.status = call.result.blockedReason ? "blocked" : status;
-    call.result.expected = expected;
-    call.result.actual = actual;
-    await this.disconnect(call);
-    if (call.result.roomName) {
-      try {
-        call.result.finalTranscript = await call.spring.finalTranscript(call.result.roomName, signal);
-        this.log(call, call.result.finalTranscript ? "Spring transcript snapshot fetched after disconnect; final persistence is asynchronous"
-          : "Spring final transcript not yet available", call.result.finalTranscript ? "info" : "warn", "spring");
-      } catch { this.log(call, "Spring final transcript unavailable; live transcript retained", "warn", "spring"); }
+    if (!call.finalized) {
+      call.ending = true;
+      await this.disconnect(call);
+      call.result.status = call.result.blockedReason ? "blocked" : "ended";
+      call.finalized = true;
     }
-    call.finalized = true;
-    return structuredClone(call.result);
+    return structuredClone({ callId, environment: call.result.environment,
+      state: call.result.blockedReason ? "blocked" : "ended",
+      transcript: call.result.transcript, logs: call.result.logs,
+      ...(call.result.blockedReason ? { blockedReason: call.result.blockedReason } : {}) });
   }
   async close() {
     await Promise.all([...this.calls.values()].filter(call => call.active).map(async call => {

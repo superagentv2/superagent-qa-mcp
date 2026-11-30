@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildQaRunReport, renderQaRunMarkdown } from "../dist/qa-run/report.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { TextConversationRuns, registerTextTools } from "../dist/qa-run/text-tools.js";
@@ -9,22 +8,6 @@ const config = { textAssistantBaseUrl: "https://django.example/", textAssistantB
 const reply = (text = "Hello") => Response.json({ text, model: "test-model", provider_response_id: "resp-1", trace: {
   events: [{ kind: "turn_completed", at: "2026-11-30T12:00:01Z", data: { text, authorization: "Bearer private" } }], omitted_events: 0,
 } });
-const summary = { status: "pass", expected: "Greets the user", actual: "Greeted the user" };
-
-test("report computes duration and cannot turn a blocked run into a pass", () => {
-  const report = buildQaRunReport({ runId: "r", environment: "DEV", channel: "voice", scenario: "Greeting", status: "pass",
-    blockedReason: "Missing adapter", startedAt: "2026-11-30T12:00:00Z", endedAt: "2026-11-30T12:00:02Z",
-    transcript: [{ role: "user", text: "Hello", at: "2026-11-30T12:00:01Z" }],
-    logs: [{ source: "adapter", level: "error", message: "Offline", at: "2026-11-30T12:00:02Z" }],
-    adapterSignals: [{ cause: "Offline", evidence: "Connection refused", confidence: "confirmed" }], ...summary });
-  assert.equal(report.status, "blocked");
-  assert.equal(report.durationMs, 2000);
-  const markdown = renderQaRunMarkdown(report);
-  for (const content of ["Greeting", "Greets the user", "Greeted the user", "blocked", "Hello", "Offline", "confirmed", "Missing adapter"]) {
-    assert.ok(markdown.includes(content), content);
-  }
-});
-
 test("multiple turns use canonical identities, full ordered history, bearer auth and exact cleanup route", async () => {
   const requests = [];
   const runs = new TextConversationRuns(config, async (url, options) => {
@@ -47,24 +30,26 @@ test("multiple turns use canonical identities, full ordered history, bearer auth
   assert.equal(requests[0].headers.Authorization, "Bearer test-token");
   assert.equal(requests[0].signal, undefined);
   assert.equal(runs.transcript(start.runId).transcript.length, 4);
-  const result = await runs.end(start.runId, summary);
+  const result = await runs.end(start.runId);
   assert.equal(requests[2].url, `https://django.example/internal/text-assistant/conversations/${start.conversationId}/`);
   assert.equal(requests[2].method, "DELETE");
-  assert.equal(result.report.status, "pass");
-  assert.equal(result.report.channel, "text");
-  assert.equal(result.report.transcript.length, 4);
-  assert.ok(result.report.logs.some(log => log.message.includes("turn_completed")));
+  assert.equal(result.state, "ended");
+  assert.equal(result.environment, "DEV");
+  assert.equal(result.transcript.length, 4);
+  assert.ok(result.logs.some(log => log.message.includes("turn_completed")));
   assert.ok(!JSON.stringify(result).includes("Bearer private"));
-  assert.deepEqual(await runs.end(start.runId, { ...summary, status: "fail" }), result);
+  assert.deepEqual(await runs.end(start.runId), result);
   assert.equal(requests.length, 3);
   await assert.rejects(runs.send(start.runId, "Again"), /ended/);
 });
 
-test("caller verdict remains fail even when service responds successfully", async () => {
+test("end returns the compact interaction shape without a verdict", async () => {
   const runs = new TextConversationRuns(config, async (_url, options) => options.method === "DELETE" ? new Response(null, { status: 204 }) : reply());
-  const { runId } = runs.start("Wrong answer");
+  const { runId } = runs.start("Interaction");
   await runs.send(runId, "Hello");
-  assert.equal((await runs.end(runId, { ...summary, status: "fail" })).report.status, "fail");
+  const ended = await runs.end(runId);
+  assert.equal(ended.state, "ended");
+  assert.deepEqual(Object.keys(ended).sort(), ["environment", "logs", "runId", "state", "transcript"]);
 });
 
 for (const settings of [{}, { ...config, textAssistantBaseUrl: "not-a-url" }, { ...config, textAssistantBaseUrl: "file:///tmp/" }]) {
@@ -74,9 +59,8 @@ for (const settings of [{}, { ...config, textAssistantBaseUrl: "not-a-url" }, { 
     assert.equal(state, "blocked");
     assert.ok(blockedReason);
     assert.equal((await runs.send(runId, "Hello")).state, "blocked");
-    const { report } = await runs.end(runId, summary);
-    assert.equal(report.status, "blocked");
-    assert.deepEqual(report.adapterSignals, []);
+    const report = await runs.end(runId);
+    assert.equal(report.state, "blocked");
     assert.ok(report.logs.some(log => log.source === "text-client" && log.level === "error"));
   });
 }
@@ -98,28 +82,26 @@ for (const [name, response] of [
     });
     const { runId } = runs.start("Greeting");
     assert.equal((await runs.send(runId, "Hello")).state, "blocked");
-    const result = await runs.end(runId, summary);
-    assert.equal(result.report.status, "blocked");
-    assert.ok(result.report.blockedReason);
-    if (name.includes("timeout")) assert.match(result.report.blockedReason, /timed out/);
-    assert.equal(result.report.transcript.length, 1);
-    assert.deepEqual(result.report.adapterSignals, []);
-    assert.ok(result.report.logs.some(log => log.source === "text-client" && log.level === "error"));
+    const result = await runs.end(runId);
+    assert.equal(result.state, "blocked");
+    assert.ok(result.blockedReason);
+    if (name.includes("timeout")) assert.match(result.blockedReason, /timed out/);
+    assert.equal(result.transcript.length, 1);
+    assert.ok(result.logs.some(log => log.source === "text-client" && log.level === "error"));
     assert.equal(deleted, true);
     assert.ok(!JSON.stringify(result).includes("secret-token"));
-    if (name === "upstream") assert.ok(result.report.logs.some(log => log.message.includes("tool_failed")));
+    if (name === "upstream") assert.ok(result.logs.some(log => log.message.includes("tool_failed")));
   });
 }
 
-test("cleanup failure prevents pass and retains the conversation identity for recovery", async () => {
+test("cleanup failure returns a blocked state and identifies the conversation in its reason", async () => {
   const runs = new TextConversationRuns(config, async () => new Response(null, { status: 503 }));
   const start = runs.start("Cleanup");
-  const result = await runs.end(start.runId, summary);
-  assert.equal(result.report.status, "blocked");
-  assert.match(result.report.blockedReason, /cleanup.*503/i);
-  assert.deepEqual(result.report.adapterSignals, []);
-  assert.ok(result.report.logs.some(log => log.source === "text-client" && log.level === "error"));
-  assert.equal(result.conversationId, start.conversationId);
+  const result = await runs.end(start.runId);
+  assert.equal(result.state, "blocked");
+  assert.match(result.blockedReason, /cleanup.*503/i);
+  assert.ok(result.logs.some(log => log.source === "text-client" && log.level === "error"));
+  assert.equal(result.runId, start.runId);
 });
 
 test("in-flight turns reject concurrent sends and closure without corrupting history", async () => {
@@ -128,7 +110,7 @@ test("in-flight turns reject concurrent sends and closure without corrupting his
   const { runId } = runs.start("Ordering");
   const first = runs.send(runId, "One");
   await assert.rejects(runs.send(runId, "Two"), /progress/);
-  await assert.rejects(runs.end(runId, summary), /progress/);
+  await assert.rejects(runs.end(runId), /progress/);
   resolve(reply());
   await first;
   assert.deepEqual(runs.transcript(runId).transcript.map(t => t.text), ["One", "Hello"]);
@@ -144,14 +126,14 @@ test("unknown runs and empty messages are errors, and snapshots cannot mutate ru
   assert.equal(runs.transcript(runId).transcript.length, 2);
 });
 
-test("registered tools return JSON payloads and reject invalid verdicts", async () => {
+test("registered tools expose an ID-only end schema and return JSON payloads", async () => {
   const registered = new Map();
   registerTextTools({ server: {}, tool(name, description, schema, callback) { registered.set(name, { schema, callback }); } },
     new TextConversationRuns({}, async () => { assert.fail("No network"); }));
   assert.deepEqual([...registered.keys()], ["text_conversation_start", "text_conversation_send", "text_conversation_transcript", "text_conversation_end"]);
   const start = JSON.parse((await registered.get("text_conversation_start").callback({ scenario: "Test" })).content[0].text);
   assert.equal(start.state, "blocked");
-  assert.equal(registered.get("text_conversation_end").schema.status.safeParse("blocked").success, false);
+  assert.deepEqual(Object.keys(registered.get("text_conversation_end").schema), ["runId"]);
   const result = await registered.get("text_conversation_transcript").callback({ runId: "unknown" });
   assert.equal(result.isError, true);
 });
@@ -170,21 +152,20 @@ test("stdio server exposes all text tools and reports missing adapter configurat
     const call = async (name, args) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
     const { runId, state } = await call("text_conversation_start", { scenario: "Config check" });
     assert.equal(state, "blocked");
-    const end = await call("text_conversation_end", { runId, ...summary });
-    assert.equal(end.report.status, "blocked");
-    assert.match(end.report.blockedReason, /QA_TEXT_ASSISTANT_BASE_URL/);
+    const end = await call("text_conversation_end", { runId });
+    assert.equal(end.state, "blocked");
+    assert.match(end.blockedReason, /QA_TEXT_ASSISTANT_BASE_URL/);
   } finally {
     await client.close();
   }
 });
 
 
-test("a text-client blocker overrides a caller fail without implying a codex-http-adapter failure", async () => {
+test("a text-client blocker remains visible after end", async () => {
   const runs = new TextConversationRuns({}, async () => { assert.fail("No network"); });
   const { runId } = runs.start("Missing configuration");
-  const { report } = await runs.end(runId, { ...summary, status: "fail" });
-  assert.equal(report.status, "blocked");
-  assert.deepEqual(report.adapterSignals, []);
+  const report = await runs.end(runId);
+  assert.equal(report.state, "blocked");
   assert.ok(report.blockedReason);
   assert.ok(report.logs.some(log => log.source === "text-client" && log.level === "error"));
 });
@@ -198,13 +179,13 @@ test("session close cleans only its open runs and evicts open and ended runs", a
   const open = runs.start("Open", "session-a");
   const ended = runs.start("Ended", "session-a");
   const other = runs.start("Other owner", "session-b");
-  await runs.end(ended.runId, summary);
+  await runs.end(ended.runId);
   const closed = await runs.closeSession("session-a");
   assert.equal(closed.length, 2);
-  const report = closed.find(item => item.report.runId === open.runId).report;
-  assert.equal(report.status, "blocked");
+  const report = closed.find(item => item.runId === open.runId);
+  assert.equal(report.state, "blocked");
   assert.equal(report.blockedReason, "session closed before end");
-  assert.equal(closed.find(item => item.report.runId === ended.runId).report.status, "pass");
+  assert.equal(closed.find(item => item.runId === ended.runId).state, "ended");
   assert.equal(deleted.length, 2);
   assert.ok(deleted.some(url => url.endsWith(`/${open.conversationId}/`)));
   assert.throws(() => runs.transcript(open.runId), /Unknown/);
@@ -229,11 +210,11 @@ test("session close waits for pending send before DELETE and evicts immediately"
   assert.equal((await sending).state, "blocked");
   const [closed] = await closing;
   assert.deepEqual(methods, ["POST", "DELETE"]);
-  assert.equal(closed.report.status, "blocked");
-  assert.equal(closed.report.transcript.length, 2);
+  assert.equal(closed.state, "blocked");
+  assert.equal(closed.transcript.length, 2);
 });
 
-test("session close during end blocks the verdict without duplicating DELETE", async () => {
+test("session close during end blocks the result without duplicating DELETE", async () => {
   let finishDelete;
   let deletes = 0;
   const runs = new TextConversationRuns(config, async () => {
@@ -241,11 +222,11 @@ test("session close during end blocks the verdict without duplicating DELETE", a
     return new Promise(resolve => { finishDelete = resolve; });
   });
   const { runId } = runs.start("Ending", "session-a");
-  const ending = runs.end(runId, summary);
+  const ending = runs.end(runId);
   const closing = runs.closeSession("session-a");
   finishDelete(new Response(null, { status: 204 }));
-  assert.equal((await ending).report.status, "blocked");
-  assert.equal((await closing)[0].report.blockedReason, "session closed before end");
+  assert.equal((await ending).state, "blocked");
+  assert.equal((await closing)[0].blockedReason, "session closed before end");
   assert.equal(deletes, 1);
 });
 
@@ -253,9 +234,9 @@ test("session close evicts runs despite cleanup failures", async () => {
   const runs = new TextConversationRuns(config, async () => { throw new Error("private endpoint/token"); });
   const { runId } = runs.start("Cleanup failure", "session-a");
   const [closed] = await runs.closeSession("session-a");
-  assert.equal(closed.report.status, "blocked");
-  assert.match(closed.report.blockedReason, /session closed before end/);
-  assert.match(closed.report.blockedReason, /Text cleanup failed/);
+  assert.equal(closed.state, "blocked");
+  assert.match(closed.blockedReason, /session closed before end/);
+  assert.match(closed.blockedReason, /Text cleanup failed/);
   assert.ok(!JSON.stringify(closed).includes("private endpoint/token"));
   assert.throws(() => runs.transcript(runId), /Unknown/);
 });
@@ -283,8 +264,8 @@ test("unconfigured session close blocks and evicts without a network request", a
   const runs = new TextConversationRuns({}, async () => { assert.fail("No network without configuration"); });
   const { runId } = runs.start("No config", "session-a");
   const [closed] = await runs.closeSession("session-a");
-  assert.equal(closed.report.status, "blocked");
-  assert.match(closed.report.blockedReason, /session closed before end/);
+  assert.equal(closed.state, "blocked");
+  assert.match(closed.blockedReason, /session closed before end/);
   assert.throws(() => runs.transcript(runId), /Unknown/);
 });
 
@@ -312,4 +293,40 @@ test("in-memory MCP transport close triggers text cleanup and preserves the voic
   assert.equal(voiceClosed, 1);
   assert.deepEqual(deleted, [`https://django.example/internal/text-assistant/conversations/${start.conversationId}/`]);
   assert.throws(() => runs.transcript(start.runId), /Unknown/);
+});
+
+test("huge Django trace stays within the 20k end/send/transcript budget", async t => {
+  const huge = "private-trace-data".repeat(10000);
+  const events = Array.from({ length: 100 }, (_, i) => ({ kind: `tool_completed_${i}`, name: "lookup", at: "2026-11-30T12:00:01Z", data: { payload: huge } }));
+  const runs = new TextConversationRuns(config, async (_url, options) => options.method === "DELETE"
+    ? new Response(null, { status: 204 }) : Response.json({ text: "Done", trace: { events } }));
+  const { runId } = runs.start("Big trace");
+  const sent = await runs.send(runId, "Hello");
+  const transcript = runs.transcript(runId);
+  const ended = await runs.end(runId);
+  for (const value of [sent, transcript, ended]) {
+    assert.ok(JSON.stringify(value).length < 20000);
+    assert.ok(!JSON.stringify(value).includes("private-trace-data"));
+  }
+  assert.equal(ended.state, "ended");
+  assert.ok(ended.logs.length <= 20);
+  assert.ok(ended.logs.every(log => log.message.length <= 500));
+  assert.ok(ended.logs.some(log => log.message === "tool_completed_99: lookup" && log.at === "2026-11-30T12:00:01.000Z"));
+  t.diagnostic(`text end payload: ${JSON.stringify(ended).length} chars`);
+});
+
+test("trace summaries cap huge names and timestamps and ignore nested payloads", async () => {
+  const runs = new TextConversationRuns(config, async (_url, options) => options.method === "DELETE"
+    ? new Response(null, { status: 204 }) : Response.json({ text: "Done", trace: { events: [
+      { kind: "tool", name: "n".repeat(155000), at: "x".repeat(155000), data: "never-include" },
+      null, { kind: { payload: "never-include" } },
+    ] } }));
+  const { runId } = runs.start("Summary limits");
+  await runs.send(runId, "Hello");
+  const ended = await runs.end(runId);
+  const traceLogs = ended.logs.filter(log => log.source === "django-text-trace");
+  assert.ok(traceLogs.every(log => log.message.length <= 500 && log.at.length === 24));
+  assert.match(traceLogs[0].message, /…\[truncated \d+ chars\]$/);
+  assert.doesNotMatch(JSON.stringify(ended), /never-include/);
+  assert.ok(JSON.stringify(ended).length < 20000);
 });
