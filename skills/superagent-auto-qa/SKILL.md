@@ -1,6 +1,6 @@
 ---
 name: superagent-auto-qa
-description: "Use when working with SuperAgent automation QA through Codex: understanding the QA system, inspecting manifests, authoring or reviewing E2E/extraction/microtest definitions and snapshot bundles, managing catalog files, lifecycle, linting, runs, jobs, coverage, requirements, or using the SuperAgent QA MCP tools."
+description: "Use when working with SuperAgent automation QA: understanding the QA system, inspecting manifests, authoring or reviewing E2E/extraction/microtest definitions and snapshot bundles, managing catalog files, lifecycle, linting, runs, jobs, coverage, requirements, or using the SuperAgent QA MCP tools."
 ---
 
 # SuperAgent Auto QA
@@ -12,7 +12,7 @@ contract workflow. It covers generated/user-authored scenarios, narrow
 micro-tests, backend extraction fixtures, run history, requirements coverage,
 and lifecycle review before tests are treated as trusted.
 
-When this plugin is installed, assume Codex may not have the SuperAgent
+When this plugin is installed, assume the agent may not have the SuperAgent
 codebase. Use the MCP tools as the primary control surface. Do not invent field
 names, tool names, assertion kinds, contract fields, lifecycle states, paths, or
 runner commands when the MCP manifest and catalog can tell you.

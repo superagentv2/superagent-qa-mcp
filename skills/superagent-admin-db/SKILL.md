@@ -1,6 +1,6 @@
 ---
 name: superagent-admin-db
-description: "Use when Codex needs SuperAgent admin debug evidence: voice-call room links and traces, WhatsApp Text Sessions users, links and interaction traces, or schema-aware read-only database inspection."
+description: "Use when the agent needs SuperAgent admin debug evidence: voice-call room links and traces, WhatsApp Text Sessions users, links and interaction traces, or schema-aware read-only database inspection."
 ---
 
 # SuperAgent Admin DB

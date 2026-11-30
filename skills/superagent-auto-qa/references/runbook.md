@@ -20,7 +20,7 @@ curl -s http://localhost:8090/health
 curl -s http://localhost:8090/eval/tests?per_page=5
 ```
 
-## Full Manifest For Codex Authoring
+## Full Manifest For Agent Authoring
 
 ```bash
 .venv/bin/python .agents/skills/superagent-auto-qa/scripts/qa_manifest.py --root . --out /tmp/qa-manifest.json
@@ -56,7 +56,7 @@ or `BACKEND_API_KEY` for `X-API-KEY`.
 ```
 
 Use the list mode before opening large docs. Use bundle mode when a future MCP,
-subagent, or offline Codex session needs a portable QA documentation snapshot.
+subagent, or offline agent session needs a portable QA documentation snapshot.
 
 ## Current Catalog Inventory
 

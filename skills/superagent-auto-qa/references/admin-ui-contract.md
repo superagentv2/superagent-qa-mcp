@@ -91,7 +91,7 @@ graph returned by `GET /eval/coverage`.
 
 Requirement mutation endpoints accept `include_coverage` as an optional query
 parameter. The default is `true` for backwards compatibility with the admin UI:
-the response is the full computed coverage graph. MCP/Codex write tools should
+the response is the full computed coverage graph. MCP/agent write tools should
 use `include_coverage=false` so create/update/delete/bulk writes return only the
 updated requirements document and hash. Fetch `GET /eval/coverage` separately
 when a coverage graph is actually needed.
@@ -226,7 +226,7 @@ File operations:
 The file tree response includes reference metadata plus managed snapshot
 `bundle_id`, generation status, and artifact availability. Use it before moving
 or deleting snapshots or seed scenarios. The frontend warning is advisory;
-Codex should still inspect the references and explain the consequence.
+The agent should still inspect the references and explain the consequence.
 
 Rename and move are coordinated across the explorer tree: folder descendants,
 YAML `snapshot`/`seed_scenario` references, managed bundle artifact paths, and

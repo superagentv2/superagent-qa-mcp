@@ -185,7 +185,7 @@ Then use:
 
 ## Review And Promote
 
-Review means a human or Codex has inspected the YAML, lint, manifest grounding,
+Review means a human or agent has inspected the YAML, lint, manifest grounding,
 expected behavior, and at least a narrow run or dry-run where appropriate.
 
 Promote means the definition becomes a trusted regression asset. Do not promote
@@ -292,7 +292,7 @@ under unknown covers.
 
 ## Full Manifest Script
 
-When Codex is asked to write tests directly, use the full manifest script before
+When the agent is asked to write tests directly, use the full manifest script before
 choosing field names or assertions:
 
 ```bash
@@ -313,7 +313,7 @@ win. Backend manifest URL precedence is `QA_BUSINESS_MANIFEST_URL`,
 The output is the full composed JSON from `/eval/manifest`: runner schema plus
 the backend business manifest response. The backend part includes active
 templates, latest `PUBLISHED` versions, and transformed pdfMe field definitions.
-Use `--require-business-schema` when authoring tests so Codex fails fast instead
+Use `--require-business-schema` when authoring tests so the agent fails fast instead
 of accidentally relying on fallback fields.
 
 Definition linting also validates non-guest E2E and extraction `user_id`
@@ -325,7 +325,7 @@ a room with unusable identity state.
 
 ## Documentation Discovery
 
-Use the docs script when a Codex session needs to learn the QA system before
+Use the docs script when an agent session needs to learn the QA system before
 editing:
 
 ```bash
@@ -348,7 +348,7 @@ Use the catalog script to understand what exists now:
 .venv/bin/python .agents/skills/superagent-auto-qa/scripts/qa_catalog.py --root . --type microtest
 ```
 
-The script classifies tests the same way Codex should reason:
+The script classifies tests the same way the agent should reason:
 
 1. Explicit YAML `test_type`.
 2. YAML shape.
@@ -373,7 +373,7 @@ coverage tags, and stale/malformed YAML.
 9. Save as `qa_status: draft`.
 10. Lint before review.
 11. Run one calibration attempt and inspect initial, turn-delta, and final state.
-12. Promote only after human/Codex review.
+12. Promote only after human/agent review.
 
 ## Snapshot Bundle Authoring Checklist
 
