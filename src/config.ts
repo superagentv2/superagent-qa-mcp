@@ -5,7 +5,7 @@ export type Environment = "DEV" | "STAGING";
 export type TextAssistantConfig = {
   textAssistantBaseUrl: string;
   textAssistantBearerToken: string;
-  textConnectionId: string;
+  textThreadId: string;
 };
 
 /** Legacy variables are DEV-only fallbacks; STAGING always requires its own settings. */
@@ -18,7 +18,7 @@ export function loadTextConfig(environment: Environment = "DEV"): TextAssistantC
   return {
     textAssistantBaseUrl: environmentSetting("QA_TEXT_ASSISTANT_BASE_URL", environment),
     textAssistantBearerToken: environmentSetting("QA_TEXT_ASSISTANT_BEARER_TOKEN", environment),
-    textConnectionId: environmentSetting("QA_TEXT_CONNECTION_ID", environment),
+    textThreadId: process.env[`QA_TEXT_THREAD_ID_${environment}`]?.trim() ?? "",
   };
 }
 
@@ -41,7 +41,7 @@ export type QaMcpConfig = {
   qaRunnerToken: string;
   textAssistantBaseUrl: string;
   textAssistantBearerToken: string;
-  textConnectionId: string;
+  textThreadId: string;
   textEnvironments?: Partial<Record<Environment, TextAssistantConfig>>;
 };
 

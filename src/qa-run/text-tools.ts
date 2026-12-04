@@ -5,8 +5,8 @@ import type { Environment, QaMcpConfig } from "../config.js";
 import { result } from "../evidence.js";
 import { appendLog, capLogMessage, summarizeTraceEvent, type InteractionLog } from "./logs.js";
 
-type TextConfig = Partial<Pick<QaMcpConfig, "textAssistantBaseUrl" | "textAssistantBearerToken" | "textConnectionId" | "textEnvironments">>;
-type Binding = { baseUrl?: URL; token: string; connectionId: string; configProblem?: string };
+type TextConfig = Partial<Pick<QaMcpConfig, "textAssistantBaseUrl" | "textAssistantBearerToken" | "textThreadId" | "textEnvironments">>;
+type Binding = { baseUrl?: URL; token: string; threadId: string; configProblem?: string };
 type EndResult = {
   runId: string;
   environment: Environment;
@@ -27,28 +27,30 @@ type Run = Pick<EndResult, "runId" | "environment" | "transcript" | "logs" | "bl
 
 class RunInputError extends Error {}
 
+const diagnosticIdentifier = z.string().regex(/^[a-z][a-z0-9_]{0,79}$/);
+
 /** Process-wide storage; each run is owned and evicted by its MCP session. */
 export class TextConversationRuns {
   private readonly runs = new Map<string, Run>();
-  private readonly connections = new Map<string, string>();
+  private readonly threadOwners = new Map<string, string>();
   constructor(private readonly config: TextConfig, private readonly request: typeof fetch = fetch) {}
 
   private bind(environment: Environment): Binding {
     const config = this.config.textEnvironments?.[environment]
       ?? (environment === "DEV" ? this.config : {});
     const binding: Binding = { token: config.textAssistantBearerToken?.trim() ?? "",
-      connectionId: config.textConnectionId?.trim().toLowerCase() ?? "" };
+      threadId: config.textThreadId?.trim().toLowerCase() ?? "" };
     const missing = [
       ...(!config.textAssistantBaseUrl?.trim() ? [`QA_TEXT_ASSISTANT_BASE_URL_${environment}`] : []),
       ...(!binding.token ? [`QA_TEXT_ASSISTANT_BEARER_TOKEN_${environment}`] : []),
-      ...(!binding.connectionId ? [`QA_TEXT_CONNECTION_ID_${environment}`] : []),
+      ...(!binding.threadId ? [`QA_TEXT_THREAD_ID_${environment}`] : []),
     ];
     if (missing.length) {
       binding.configProblem = `${environment} text client is not configured: set ${missing.join(", ")}`;
       return binding;
     }
-    if (!z.string().uuid().safeParse(binding.connectionId).success) {
-      binding.configProblem = `QA_TEXT_CONNECTION_ID_${environment} must be a UUID`;
+    if (!z.string().uuid().safeParse(binding.threadId).success) {
+      binding.configProblem = `QA_TEXT_THREAD_ID_${environment} must be a UUID`;
       return binding;
     }
     try {
@@ -65,14 +67,14 @@ export class TextConversationRuns {
   start(scenario: string, sessionId = "local", environment: Environment = "DEV") {
     if (!scenario.trim()) throw new RunInputError("Scenario must be nonempty");
     const binding = this.bind(environment);
-    const run: Run = { runId: randomUUID(), conversationId: binding.connectionId, sessionId, environment,
+    const run: Run = { runId: randomUUID(), conversationId: binding.threadId, sessionId, environment,
       binding,
       transcript: [], logs: [], busy: false };
     if (binding.configProblem) this.block(run, binding.configProblem);
     else {
-      const owner = this.connections.get(run.conversationId);
-      if (owner) this.block(run, `Connection already has open run ${owner}; end that run first`);
-      else this.connections.set(run.conversationId, run.runId);
+      const owner = this.threadOwners.get(run.conversationId);
+      if (owner) this.block(run, `Thread already has open run ${owner}; end that run first`);
+      else this.threadOwners.set(run.conversationId, run.runId);
     }
     this.runs.set(run.runId, run);
     return this.identity(run);
@@ -93,10 +95,11 @@ export class TextConversationRuns {
     run.transcript.push({ role: "user", text: message, at: new Date().toISOString() });
     const turnId = randomUUID();
     try {
-      const response = await this.request(new URL("internal/text-assistant/respond/", run.binding.baseUrl), {
+      const response = await this.request(new URL("internal/text-assistant/v2/respond/", run.binding.baseUrl), {
         method: "POST", redirect: "error",
         headers: { Authorization: `Bearer ${run.binding.token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ conversation_id: run.conversationId, turn_id: turnId,
+          channel: "whatsapp", focus: null, events: true,
           messages: run.transcript.map(turn => ({ role: turn.role, content: turn.text })) }),
       });
       this.log(run, "info", `Respond HTTP ${response.status}; turn_id=${turnId}`);
@@ -107,8 +110,18 @@ export class TextConversationRuns {
       });
       this.captureTrace(run, body?.trace);
       if (!response.ok) {
-        this.block(run, `Text response failed with HTTP ${response.status}; turn_id=${turnId}`);
-      } else if (typeof body?.text !== "string" || !body.text.trim()) {
+        const code = diagnosticIdentifier.safeParse(body?.error);
+        const detail = code.success ? ` (${code.data})` : "";
+        this.block(run, `Text response failed with HTTP ${response.status}${detail}; turn_id=${turnId}`);
+      } else if (body?.status === "interrupted") {
+        const tools = Array.isArray(body.completed_tools)
+          ? body.completed_tools.slice(0, 10).filter((tool: unknown) => diagnosticIdentifier.safeParse(tool).success)
+          : [];
+        if (tools.length) this.log(run, "info", `Completed tools: ${tools.join(", ")}`);
+        this.block(run, `Text turn interrupted; turn_id=${turnId}`);
+      } else if (body?.status !== "completed") {
+        this.block(run, `Text response did not contain a valid turn status; turn_id=${turnId}`);
+      } else if (typeof body.text !== "string" || !body.text.trim()) {
         this.block(run, `Text response did not contain nonempty text; turn_id=${turnId}`);
       } else {
         run.transcript.push({ role: "assistant", text: body.text, at: new Date().toISOString() });
@@ -137,7 +150,7 @@ export class TextConversationRuns {
       if (!run.final) this.block(run, "session closed before end");
     }
     return Promise.all(owned.map(async run => {
-      // Keep the connection reserved until its pending POST settles.
+      // Keep the thread reserved until its pending POST settles.
       await run.pending;
       if (run.final) return structuredClone(run.final);
       return this.endRun(run);
@@ -145,7 +158,7 @@ export class TextConversationRuns {
   }
 
   private endRun(run: Run): EndResult {
-    if (this.connections.get(run.conversationId) === run.runId) this.connections.delete(run.conversationId);
+    if (this.threadOwners.get(run.conversationId) === run.runId) this.threadOwners.delete(run.conversationId);
     run.final = structuredClone({ runId: run.runId, environment: run.environment,
       state: run.blockedReason ? "blocked" : "ended", transcript: run.transcript, logs: run.logs,
       ...(run.blockedReason ? { blockedReason: run.blockedReason } : {}) });
@@ -232,13 +245,13 @@ export function registerTextTools(server: McpServer, runs: TextConversationRuns,
         text: error instanceof RunInputError ? error.message : "Text QA operation failed; check server logs" }] };
     }
   };
-  server.tool("text_conversation_start", "Start a Django text conversation in DEV (default) or STAGING (production data). Does not exercise WhatsApp delivery.",
+  server.tool("text_conversation_start", "Start a direct Django v2 text conversation in DEV (default) or STAGING (production data). Does not exercise WhatsApp delivery.",
     { scenario: nonempty, environment: z.enum(["DEV", "STAGING"]).default("DEV") },
     async ({ scenario, environment }) => call(() => runs.start(scenario, sessionId, environment)));
   server.tool("text_conversation_send", "Send one user message and append Django's reply. Await each send before sending another. Client or service failures block the run.",
     { runId, message: nonempty }, async ({ runId, message }) => call(() => runs.send(runId, message)));
   server.tool("text_conversation_transcript", "Read the ordered user/assistant conversation transcript.",
     { runId }, async ({ runId }) => call(() => runs.transcript(runId)));
-  server.tool("text_conversation_end", "End the run and return its transcript and short logs; the connection's conversation stays open.",
+  server.tool("text_conversation_end", "End the run and return its transcript and short logs. The Django conversation stays open.",
     { runId }, async ({ runId }) => call(() => runs.end(runId)));
 }

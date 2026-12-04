@@ -18,10 +18,10 @@ QA_RUNNER_URL=http://localhost:8090
 QA_RUNNER_TOKEN=
 QA_TEXT_ASSISTANT_BASE_URL_DEV=
 QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV=
-QA_TEXT_CONNECTION_ID_DEV=
+QA_TEXT_THREAD_ID_DEV=
 QA_TEXT_ASSISTANT_BASE_URL_STAGING=
 QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING=
-QA_TEXT_CONNECTION_ID_STAGING=
+QA_TEXT_THREAD_ID_STAGING=
 MCP_TRANSPORT=stdio
 MCP_HOST=127.0.0.1
 MCP_PORT=3009
@@ -54,8 +54,7 @@ The admin user gets `MCP_TOKEN`; the admin user does not get `QA_RUNNER_TOKEN`.
 `QA_MCP_TOKEN` is accepted only as a backward-compatible fallback for older
 local configs; use `MCP_TOKEN` going forward.
 
-The `EVIDENCE_*` settings enable read-only room, template, and WhatsApp Text
-Sessions tools. DEV and
+The `EVIDENCE_*` settings enable read-only room, template, and Text Sessions tools. DEV and
 STAGING are selected explicitly on every call; STAGING is the production data
 schema. Each database URL should use a dedicated SELECT-only PostgreSQL role
 with access solely to its matching schema. Queries are fixed and parameterized,
@@ -210,8 +209,10 @@ The server exposes the QA automation API as MCP tools:
   run, and triage.
 - Legacy scenario compatibility endpoints.
 - Read-only DEV/STAGING room, trace, event, log, document field, template,
-  and WhatsApp Text Sessions inspection. See
-  `skills/superagent-auto-qa/references/evidence-tools.md`.
+  and Text Sessions inspection. Text Sessions uses one assistant thread UUID per
+  user across channels. Message IDs and paging anchors beyond JavaScript's safe
+  integer range are returned as exact decimal strings. Use a thread UUID in admin
+  debug links. See `skills/superagent-auto-qa/references/evidence-tools.md`.
 - Explicit preview/apply template configuration promotion between DEV and
   STAGING, with a separate cache-refresh recovery tool. See
   `skills/superagent-auto-qa/references/template-promotion.md`.
@@ -292,7 +293,7 @@ The plugin installs:
 - A concise `superagent-auto-qa` skill that explains the QA automation system
   and tells Codex how to use the MCP safely.
 - A `superagent-admin-db` skill for SuperAgent database inspection and changes,
-  voice room debug links, and WhatsApp Text Sessions user, sender and trace links.
+  voice room debug links, and Text Sessions threads, channel bindings and message traces.
 
 The plugin does not include secrets. Admin users provide only `MCP_TOKEN`.
 `QA_RUNNER_TOKEN` stays in the hosted MCP environment.
@@ -557,47 +558,48 @@ fallback.
 | --- | --- | --- |
 | Django service root | `QA_TEXT_ASSISTANT_BASE_URL_DEV` | `QA_TEXT_ASSISTANT_BASE_URL_STAGING` |
 | Django service bearer token | `QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV` | `QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING` |
-| WhatsApp connection UUID | `QA_TEXT_CONNECTION_ID_DEV` | `QA_TEXT_CONNECTION_ID_STAGING` |
+| Spring QA thread UUID | `QA_TEXT_THREAD_ID_DEV` | `QA_TEXT_THREAD_ID_STAGING` |
 | Spring API base | `QA_VOICE_BACKEND_URL_DEV` | `QA_VOICE_BACKEND_URL_STAGING` |
 | Spring API key | `QA_VOICE_API_KEY_DEV` | `QA_VOICE_API_KEY_STAGING` |
 | Voice caller user ID | `QA_VOICE_USER_ID_DEV` | `QA_VOICE_USER_ID_STAGING` |
 
-For each setting, the nonempty suffixed variable takes precedence. The original
-unsuffixed variables remain **DEV-only fallbacks** when that DEV setting is absent
-or blank. STAGING never uses unsuffixed or DEV values. `QA_VOICE_TIME_ZONE` remains
-optional and shared between environments.
+Use the suffixed variable for each thread ID. For the Django URL and token and
+the voice settings, the original unsuffixed variables remain **DEV-only fallbacks**
+when the DEV setting is absent or blank. `QA_VOICE_TIME_ZONE` is optional and shared
+between environments.
 
 The text base URL is the Django service root (not the QA runner or Spring backend),
 and the bearer token is its `DJANGO_SERVICE_TOKEN`. These settings are independent
-of the existing MCP and evidence tokens. `qa_data_capabilities_get` includes `text`
-and `voice` booleans per environment for required-setting presence; these do not
-probe connectivity or validate credentials.
+of the existing MCP and evidence tokens. `qa_data_capabilities_get` reports `text`
+availability when the Django URL, bearer token and a syntactically valid thread UUID
+are configured. It also reports `voice` availability per environment. Connectivity,
+credentials and thread ownership require separate verification.
 
 - `text_conversation_start({scenario, environment?})` returns `{runId, conversationId, environment, state, blockedReason?}`.
 - `text_conversation_send({runId, message})` adds the user message and reply, returning the same identity plus `reply` (null when blocked). Await each turn.
 - `text_conversation_transcript({runId})` returns the identity plus `transcript: [{role, text, at}]`.
 - `text_conversation_end({runId})` releases the local run and returns `{runId, environment, state, transcript, logs, blockedReason?}`. Repeating end returns the original result.
 
-`conversationId` is the configured WhatsApp connection UUID, which Spring uses to
-resolve its owner for document tools. Missing or invalid `QA_TEXT_CONNECTION_ID_DEV`
-or `QA_TEXT_CONNECTION_ID_STAGING` blocks start; `QA_TEXT_CONNECTION_ID` is a DEV-only
-fallback. Only one open run may use a connection in this server process, across MCP
-sessions. A second start is blocked with the owning run ID; end that run first.
-End releases the local run and its connection reservation. The Django conversation
-and history persist across runs on that connection, like a real user's chat.
-MCP session closure releases its runs locally without sending HTTP requests.
+`conversationId` is the UUID of an existing Spring assistant thread owned by the
+QA user. Spring uses it to resolve the owner for document tools. Missing or invalid
+`QA_TEXT_THREAD_ID_DEV` or `QA_TEXT_THREAD_ID_STAGING` blocks start. Only one open run
+may use a thread in this server process, across MCP sessions. A blocked second start
+names the owning run. End and MCP session closure release runs locally and preserve
+Django's server-side conversation state.
 
-The adapter sends messages with bearer-authenticated
-`POST /internal/text-assistant/respond/`. It tests Django AI behavior directly;
-it does not test WhatsApp routing, archival, or delivery. End and session closure
-preserve the server-side conversation and history.
+The adapter sends the run's local history through bearer-authenticated
+`POST /internal/text-assistant/v2/respond/`. Each send uses a fresh turn UUID and
+the WhatsApp channel. The probe covers Django AI and tool behavior. Spring queueing,
+workspace cards and WhatsApp transport or delivery require separate tests.
 Local runs and their captured transcripts live only in server-process memory.
 Session closure waits for pending operations, marks unfinished runs blocked with
 `session closed before end`, and evicts that session's runs; restarting the MCP
 loses their handles. No custom time limit is imposed. Missing/invalid configuration,
-transport errors, invalid responses, and unsuccessful HTTP responses return
-`blocked` with a short `blockedReason`. End returns `ended`, or `blocked` when a
-prior failure occurred; repeated end returns the same result.
+transport errors, invalid responses, unsuccessful HTTP responses and interrupted
+turns return `blocked` with a short `blockedReason`. The reason includes a Django
+error code when available. Interrupted turns preserve the input and log completed
+tools when available. End returns `ended`, or `blocked` when a prior failure occurred.
+Repeated end returns the same result.
 
 End results contain the captured transcript once and the latest 20 log entries.
 Each log has `source`, `level`, `message`, and `at`; messages are single lines capped
