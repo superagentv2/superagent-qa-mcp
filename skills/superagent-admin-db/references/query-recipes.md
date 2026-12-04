@@ -6,8 +6,9 @@ Run with:
 python3 skills/superagent-admin-db/scripts/db_query.py --env dev --sql '<SQL>'
 ```
 
-The script rejects mutating SQL and runs transactions as read-only. Still use
-focused `select` lists and `limit` clauses; the database is not a piñata.
+The script runs SQL as written with the configured role's full access, so writes
+and schema changes take effect. It refuses only psql backslash commands. Still
+use focused `select` lists and `limit` clauses; the database is not a piñata.
 
 ## Locate A Voice Session
 

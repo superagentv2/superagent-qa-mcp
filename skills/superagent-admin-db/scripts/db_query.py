@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run guarded read-only SuperAgent database queries from a local env file."""
+"""Run SuperAgent database SQL from a local env file with the configured role's full access."""
 
 from __future__ import annotations
 
@@ -16,37 +16,7 @@ from typing import Optional
 
 
 DEFAULT_ENV_FILE = Path("~/.config/superagent/admin-db.env").expanduser()
-READ_PREFIXES = ("select", "with", "show", "explain")
 SCHEMA_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-BLOCKED_WORDS = {
-    "insert",
-    "update",
-    "delete",
-    "alter",
-    "drop",
-    "truncate",
-    "create",
-    "grant",
-    "revoke",
-    "merge",
-    "call",
-    "copy",
-    "execute",
-    "do",
-    "vacuum",
-    "analyze",
-    "reindex",
-    "cluster",
-    "refresh",
-    "comment",
-    "notify",
-    "listen",
-    "unlisten",
-    "begin",
-    "commit",
-    "rollback",
-    "savepoint",
-}
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -84,20 +54,14 @@ def strip_sql_comments(sql: str) -> str:
     return "\n".join(line.split("--", 1)[0] for line in sql.splitlines())
 
 
-def validate_read_only(sql: str) -> str:
+def validate_sql(sql: str) -> str:
     compact = strip_sql_comments(sql).strip()
     if not compact:
         raise SystemExit("empty SQL")
+    # psql meta-commands (for example \! or \o) act on this machine, not the database.
     if re.search(r"(?m)^\s*\\", compact):
         raise SystemExit("psql meta-commands are not allowed")
-    first = re.match(r"^\s*([A-Za-z]+)", compact)
-    if not first or first.group(1).lower() not in READ_PREFIXES:
-        raise SystemExit("only SELECT/WITH/SHOW/EXPLAIN read queries are allowed")
-    words = {word.lower() for word in re.findall(r"\b[A-Za-z_]+\b", compact)}
-    blocked = sorted(words & BLOCKED_WORDS)
-    if blocked:
-        raise SystemExit(f"blocked SQL keyword(s): {', '.join(blocked)}")
-    return compact.rstrip().rstrip(";")
+    return sql.strip()
 
 
 def normalize_schema(schema: str) -> str:
@@ -192,8 +156,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", help="Environment suffix: dev, staging, prod")
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE)
-    parser.add_argument("--sql", help="Read-only SQL to execute")
-    parser.add_argument("--file", type=Path, help="File containing read-only SQL")
+    parser.add_argument("--sql", help="SQL to execute")
+    parser.add_argument("--file", type=Path, help="File containing SQL to execute")
     parser.add_argument("--csv", action="store_true", help="Emit CSV output")
     args = parser.parse_args()
 
@@ -205,11 +169,11 @@ def main() -> int:
     values = parse_env_file(args.env_file.expanduser())
     env_name = normalize_env(args.env, values)
     sql = args.sql if args.sql else args.file.read_text(encoding="utf-8")
-    safe_sql = validate_read_only(sql)
+    checked_sql = validate_sql(sql)
     conn_args, extra_env, host_label, schema = connection_args(values, env_name)
 
-    schema_sql = f"set local search_path to {quote_identifier(schema)};\n" if schema else ""
-    wrapped = f"begin transaction read only;\n{schema_sql}{safe_sql};\ncommit;\n"
+    schema_sql = f"set search_path to {quote_identifier(schema)};\n" if schema else ""
+    wrapped = f"{schema_sql}{checked_sql.rstrip().rstrip(';')};\n"
     cmd = ["psql", "--no-psqlrc", "--set", "ON_ERROR_STOP=1", *conn_args]
     if args.csv:
         cmd.append("--csv")
@@ -217,7 +181,7 @@ def main() -> int:
     env = os.environ.copy()
     env.update(extra_env)
 
-    print(f"SUPERAGENT_DB_QUERY env={env_name} host={host_label} readonly=True", file=sys.stderr)
+    print(f"SUPERAGENT_DB_QUERY env={env_name} host={host_label} access=full", file=sys.stderr)
     with tempfile.TemporaryFile("w+") as stdin:
         stdin.write(wrapped)
         stdin.seek(0)

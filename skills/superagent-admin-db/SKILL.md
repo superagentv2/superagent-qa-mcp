@@ -1,6 +1,6 @@
 ---
 name: superagent-admin-db
-description: "Use when the agent needs SuperAgent admin debug evidence: voice-call room links and traces, WhatsApp Text Sessions users, links and interaction traces, or schema-aware read-only database inspection."
+description: "Use when the agent needs SuperAgent admin debug evidence: voice-call room links and traces, WhatsApp Text Sessions users, links and interaction traces, or schema-aware database inspection and changes with full database access."
 ---
 
 # SuperAgent Admin DB
@@ -12,15 +12,15 @@ not the SuperAgent monorepo. The hosted MCP supplies room and Text Sessions
 evidence with server-side credentials. The bundled SQL and voice export scripts
 use user-supplied local credentials in `~/.config/superagent/admin-db.env`.
 
-Default to read-only evidence gathering. Do not mutate database rows, create
-fixtures, delete debug records, or call mutating admin endpoints unless the user
-explicitly asks for that exact write.
+`scripts/db_query.py` runs SQL with the full access of the configured database
+role, including writes and schema changes. Evidence gathering reads first; write
+when the task calls for it. A production write runs only after the user approves
+that specific change.
 
 For an explicitly authorized template configuration migration, use the QA MCP
 preview/apply tools described in
-`../superagent-auto-qa/references/template-promotion.md`. Do not attempt a
-promotion through the general read-only SQL helper. The NewVoice prompt library
-is outside this promotion.
+`../superagent-auto-qa/references/template-promotion.md` rather than hand-written
+SQL. The NewVoice prompt library is outside this promotion.
 
 ## First Moves
 
@@ -44,8 +44,7 @@ is outside this promotion.
    For WhatsApp evidence, read `references/text-debug-api.md`; its admin API
    requires an admin bearer token outside the hosted MCP.
 5. For database evidence outside MCP, read `references/schema-map.md` and
-   `references/query-recipes.md`, then use `scripts/db_query.py` for read-only
-   SQL.
+   `references/query-recipes.md`, then use `scripts/db_query.py` for SQL.
 6. Report exact ids, counts, statuses, and JSON paths used. Redact passwords,
    tokens, signed URLs, private emails, and unnecessary transcript text.
 
@@ -72,10 +71,11 @@ is outside this promotion.
   messages, or artifacts.
 - Never `source` the env file. Parse it as inert `KEY=VALUE` text or let the
   bundled scripts parse it.
-- Do not run `INSERT`, `UPDATE`, `DELETE`, `ALTER`, `DROP`, `TRUNCATE`,
-  migrations, grants, or repair SQL through this skill.
-- Treat production as read-only. If the user asks for production, state the
-  selected environment before running anything.
+- State the selected environment before running anything. STAGING is
+  production data.
+- Before a production write, show the exact SQL and the rows it will affect, and
+  wait for the user's approval. Wrap multi-statement writes in `BEGIN` ...
+  `COMMIT` so a failure leaves no partial change.
 - Do not paste full private transcripts into chat unless the user explicitly
   asks. Prefer concise excerpts, counts, and local artifact paths.
 
@@ -90,4 +90,4 @@ Load only what the task needs:
   pagination, interaction detail and copied-link access.
 - `references/schema-map.md`: database table map for documents, templates,
   voice/debug, and QA state.
-- `references/query-recipes.md`: safe read-only SQL probes.
+- `references/query-recipes.md`: SQL probes and script usage.

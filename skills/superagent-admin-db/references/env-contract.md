@@ -56,7 +56,7 @@ different SuperAgent schemas through the URL query parameter:
 ```
 
 The bundled DB helper removes `currentSchema` from the connection URL and
-applies it inside the read-only transaction with `SET LOCAL search_path`. This
+applies it at the start of the session with `SET search_path`. This
 avoids relying on Postgres startup options that some managed servers reject.
 
 Managed Postgres hosts normally require SSL. The helper respects `sslmode=` in

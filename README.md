@@ -291,7 +291,7 @@ The plugin installs:
 - The hosted SuperAgent QA MCP config.
 - A concise `superagent-auto-qa` skill that explains the QA automation system
   and tells Codex how to use the MCP safely.
-- A `superagent-admin-db` skill for read-only SuperAgent database inspection,
+- A `superagent-admin-db` skill for SuperAgent database inspection and changes,
   voice room debug links, and WhatsApp Text Sessions user, sender and trace links.
 
 The plugin does not include secrets. Admin users provide only `MCP_TOKEN`.
@@ -496,8 +496,9 @@ provides Spring/JDBC values instead, use `SUPERAGENT_DB_URL_<ENV>` as
 
 DEV and staging can use the same physical database with different schemas, for
 example `?currentSchema=superagent_dev_schema` and
-`?currentSchema=superagent_staging_schema`. The helper applies that schema
-inside a read-only transaction and defaults SSL on for non-local database hosts.
+`?currentSchema=superagent_staging_schema`. The helper applies that schema at
+the start of the session, runs SQL with the role's full access, and defaults SSL
+on for non-local database hosts.
 
 Optional staging/prod credentials can use the same suffix pattern:
 
