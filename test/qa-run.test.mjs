@@ -5,8 +5,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { TextConversationRuns, registerTextTools } from "../dist/qa-run/text-tools.js";
 
-const config = { textAssistantBaseUrl: "https://django.example/", textAssistantBearerToken: "test-token", textConnectionId: "11111111-1111-4111-8111-111111111111" };
-const reply = (text = "Hello") => Response.json({ text, model: "test-model", provider_response_id: "resp-1", trace: {
+const config = { textAssistantBaseUrl: "https://django.example/", textAssistantBearerToken: "test-token", textThreadId: "11111111-1111-4111-8111-111111111111" };
+const reply = (text = "Hello") => Response.json({ status: "completed", text, model: "test-model", provider_response_id: "resp-1", trace: {
   events: [{ kind: "turn_completed", at: "2026-11-30T12:00:01Z", data: { text, authorization: "Bearer private" } }], omitted_events: 0,
 } });
 test("multiple turns use canonical identities, full ordered history, bearer auth and no HTTP on end", async () => {
@@ -17,17 +17,22 @@ test("multiple turns use canonical identities, full ordered history, bearer auth
   });
   const start = runs.start("Greeting");
   assert.match(start.runId, /^[0-9a-f-]{36}$/);
-  assert.equal(start.conversationId, config.textConnectionId);
+  assert.equal(start.conversationId, config.textThreadId);
   assert.equal(start.state, "active");
   assert.equal((await runs.send(start.runId, " Hi ")).reply, "Hello");
   await runs.send(start.runId, "Bye");
   const first = JSON.parse(requests[0].body);
   const second = JSON.parse(requests[1].body);
   assert.equal(first.conversation_id, start.conversationId);
+  for (const request of [first, second]) {
+    assert.equal(request.channel, "whatsapp");
+    assert.equal(request.focus, null);
+    assert.equal(request.events, true);
+  }
   assert.match(first.turn_id, /^[0-9a-f-]{36}$/);
   assert.notEqual(first.turn_id, second.turn_id);
   assert.deepEqual(second.messages, [{ role: "user", content: " Hi " }, { role: "assistant", content: "Hello" }, { role: "user", content: "Bye" }]);
-  assert.equal(requests[0].url, "https://django.example/internal/text-assistant/respond/");
+  assert.equal(requests[0].url, "https://django.example/internal/text-assistant/v2/respond/");
   assert.equal(requests[0].headers.Authorization, "Bearer test-token");
   assert.equal(requests[0].signal, undefined);
   assert.equal(runs.transcript(start.runId).transcript.length, 4);
@@ -72,7 +77,8 @@ for (const [name, response] of [
   ["unauthorized", () => Response.json({ error: "unauthorized", secret: "secret-token" }, { status: 401 })],
   ["upstream", () => Response.json({ error: "text_assistant_unavailable", trace: { events: [{ kind: "tool_failed", data: { code: "unavailable" } }] } }, { status: 503 })],
   ["invalid JSON", () => new Response("not json")],
-  ["missing text", () => Response.json({ trace: { events: [] } })],
+  ["invalid status", () => Response.json({ status: "queued", text: "Not a completed reply" })],
+  ["missing text", () => Response.json({ status: "completed", trace: { events: [] } })],
 ]) {
   test(`${name} blocks and preserves attempted user turn; end releases the lock without HTTP`, async () => {
     let requests = 0;
@@ -92,9 +98,30 @@ for (const [name, response] of [
     assert.equal(requests, 1);
     assert.equal(runs.start("After failure").state, "active");
     assert.ok(!JSON.stringify(result).includes("secret-token"));
-    if (name === "upstream") assert.ok(result.logs.some(log => log.message.includes("tool_failed")));
+    if (name === "upstream") {
+      assert.match(result.blockedReason, /text_assistant_unavailable/);
+      assert.ok(result.logs.some(log => log.message.includes("tool_failed")));
+    }
   });
 }
+
+test("an interrupted turn reports completed tools without appending an assistant reply", async () => {
+  const runs = new TextConversationRuns(config, async () => Response.json({
+    status: "interrupted",
+    completed_tools: ["list_contracts"],
+    focus_applied: null,
+    trace: { events: [{ kind: "turn_interrupted" }] },
+  }));
+  const { runId } = runs.start("Interrupted");
+  const sent = await runs.send(runId, "List my contracts");
+  assert.equal(sent.state, "blocked");
+  assert.equal(sent.reply, null);
+  assert.match(sent.blockedReason, /interrupted.*turn_id=/);
+  const ended = await runs.end(runId);
+  assert.deepEqual(ended.transcript.map(turn => turn.role), ["user"]);
+  assert.ok(ended.logs.some(log => log.message.includes("turn_interrupted")));
+  assert.ok(ended.logs.some(log => log.message.includes("list_contracts")));
+});
 
 test("ending an unused run releases its lock without contacting Django", async () => {
   let requests = 0;
@@ -182,9 +209,9 @@ test("session close cleans only its open runs and evicts open and ended runs", a
     return reply();
   });
   const open = runs.start("Open", "session-a");
-  settings.textConnectionId = randomUUID();
+  settings.textThreadId = randomUUID();
   const ended = runs.start("Ended", "session-a");
-  settings.textConnectionId = randomUUID();
+  settings.textThreadId = randomUUID();
   const other = runs.start("Other owner", "session-b");
   await runs.end(ended.runId);
   const closed = await runs.closeSession("session-a");
@@ -194,7 +221,7 @@ test("session close cleans only its open runs and evicts open and ended runs", a
   assert.equal(report.blockedReason, "session closed before end");
   assert.equal(closed.find(item => item.runId === ended.runId).state, "ended");
   assert.deepEqual(requests, []);
-  settings.textConnectionId = open.conversationId;
+  settings.textThreadId = open.conversationId;
   assert.equal(runs.start("Released", "session-c").state, "active");
   assert.throws(() => runs.transcript(open.runId), /Unknown/);
   assert.throws(() => runs.transcript(ended.runId), /Unknown/);
@@ -202,7 +229,7 @@ test("session close cleans only its open runs and evicts open and ended runs", a
   assert.deepEqual(await runs.closeSession("session-a"), []);
 });
 
-test("session close reserves the connection until pending send settles and evicts immediately", async () => {
+test("session close reserves the thread until pending send settles and evicts immediately", async () => {
   let finishSend;
   const methods = [];
   const runs = new TextConversationRuns(config, async (_url, options) => {
@@ -248,7 +275,7 @@ test("registered session close chains existing hooks and cleans only its text ru
   registerTextTools(second, runs, "session-b");
   const start = async server => JSON.parse((await server.callbacks.get("text_conversation_start")({ scenario: "Owned" })).content[0].text);
   const a = await start(first);
-  settings.textConnectionId = randomUUID();
+  settings.textThreadId = randomUUID();
   const b = await start(second);
   await first.server.onclose();
   assert.equal(previousClosed, 1);
@@ -295,7 +322,7 @@ test("in-memory MCP transport close triggers text cleanup and preserves the voic
 test("huge Django trace stays within the 20k end/send/transcript budget", async t => {
   const huge = "private-trace-data".repeat(10000);
   const events = Array.from({ length: 100 }, (_, i) => ({ kind: `tool_completed_${i}`, name: "lookup", at: "2026-11-30T12:00:01Z", data: { payload: huge } }));
-  const runs = new TextConversationRuns(config, async () => Response.json({ text: "Done", trace: { events } }));
+  const runs = new TextConversationRuns(config, async () => Response.json({ status: "completed", text: "Done", trace: { events } }));
   const { runId } = runs.start("Big trace");
   const sent = await runs.send(runId, "Hello");
   const transcript = runs.transcript(runId);
@@ -312,7 +339,7 @@ test("huge Django trace stays within the 20k end/send/transcript budget", async 
 });
 
 test("trace summaries cap huge names and timestamps and ignore nested payloads", async () => {
-  const runs = new TextConversationRuns(config, async () => Response.json({ text: "Done", trace: { events: [
+  const runs = new TextConversationRuns(config, async () => Response.json({ status: "completed", text: "Done", trace: { events: [
       { kind: "tool", name: "n".repeat(155000), at: "x".repeat(155000), data: "never-include" },
       null, { kind: { payload: "never-include" } },
     ] } }));
@@ -326,18 +353,18 @@ test("trace summaries cap huge names and timestamps and ignore nested payloads",
   assert.ok(JSON.stringify(ended).length < 20000);
 });
 
-for (const connection of [undefined, "", "not-a-uuid"]) {
-  test(`missing/invalid connection blocks before HTTP: ${connection}`, async () => {
-    const runs = new TextConversationRuns({ ...config, textConnectionId: connection }, async () => assert.fail("No HTTP"));
+for (const threadId of [undefined, "", "not-a-uuid"]) {
+  test(`missing/invalid thread ID blocks before HTTP: ${threadId}`, async () => {
+    const runs = new TextConversationRuns({ ...config, textThreadId: threadId }, async () => assert.fail("No HTTP"));
     const started = runs.start("Binding");
     assert.equal(started.state, "blocked");
-    assert.match(started.blockedReason, /QA_TEXT_CONNECTION_ID_DEV/);
+    assert.match(started.blockedReason, /QA_TEXT_THREAD_ID_DEV/);
     assert.equal((await runs.send(started.runId, "Hello")).state, "blocked");
     assert.equal((await runs.end(started.runId)).state, "blocked");
   });
 }
 
-test("a connection belongs to one open run across sessions; rejected end cannot unlock it or send HTTP", async () => {
+test("a thread belongs to one open run across sessions; rejected end cannot unlock it or send HTTP", async () => {
   const requests = [];
   const runs = new TextConversationRuns(config, async (url) => {
     requests.push(String(url));
@@ -360,7 +387,7 @@ test("a connection belongs to one open run across sessions; rejected end cannot 
 });
 
 test("spring_response trace includes status, endpoint, tool and bounded body/error without raw prompts", async () => {
-  const runs = new TextConversationRuns(config, async () => Response.json({ text: "Done", trace: { events: [
+  const runs = new TextConversationRuns(config, async () => Response.json({ status: "completed", text: "Done", trace: { events: [
       { kind: "spring_response", at: "2026-11-30T12:00:01Z", data: { status: 503, path: "/documents/search", tool_name: "contract_search", body: "temporarily unavailable ".repeat(10000), prompts: "RAW-PROMPT", tools: [{ definition: "RAW-TOOL" }] } },
       { kind: "tool_failed", data: { error: { message: "lookup failed", prompt: "RAW-PROMPT", tools: "RAW-TOOL" }, result: { summary: "no documents", prompt: "RAW-PROMPT" } } },
       { kind: "spring_response", data: { status: 500, body: JSON.stringify({ error: "service unavailable", prompt: "RAW-PROMPT", tools: "RAW-TOOL" }) } },

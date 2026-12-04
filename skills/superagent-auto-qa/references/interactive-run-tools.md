@@ -24,21 +24,19 @@ interaction state and content without assessing it.
 
 ## Text: Django internal API only
 
-These tools POST to Django's `internal/text-assistant/respond/` API. They exercise
-Django AI/tool behavior, **not WhatsApp delivery** or the WhatsApp transport.
-Local text runs and their captured transcripts are in memory; run IDs are
-unavailable after server restart or owning MCP session cleanup. The server-side
-conversation and history persist across runs on the configured connection, like
-a real user's chat. Await each send before another send or end.
+These tools send the run's local message history to Django's
+`/internal/text-assistant/v2/respond/` API with a fresh turn UUID and the WhatsApp
+channel. They exercise Django AI and tool behavior. Spring queueing, workspace
+cards and WhatsApp transport or delivery require separate tests. An interrupted
+turn returns `blocked` with no assistant reply and preserves the input. Await
+each send before another send or end.
 
-`conversationId` is the configured WhatsApp connection UUID used by Spring to
-resolve the owner for document tools: `QA_TEXT_CONNECTION_ID_DEV` or
-`QA_TEXT_CONNECTION_ID_STAGING`, with `QA_TEXT_CONNECTION_ID` as a DEV-only fallback.
-Missing or invalid UUID configuration blocks start. Only one open run per connection
-is allowed in this server process, across MCP sessions. A blocked second start names
-the open run ID; end that run first. End releases the local run and its connection
-reservation. Session closure releases its runs locally. Neither operation sends
-HTTP requests or clears the Django conversation or its history.
+`conversationId` is the UUID of an existing Spring assistant thread owned by
+the QA user. Set `QA_TEXT_THREAD_ID_DEV` or `QA_TEXT_THREAD_ID_STAGING` for the
+target environment. Missing or invalid UUID configuration blocks start. Only
+one open run per thread is allowed in this server process, across MCP sessions.
+A blocked second start names the open run ID. End releases that run and its
+thread reservation locally. Django's conversation state persists across runs.
 
 | Tool | Parameters | Return payload |
 | --- | --- | --- |
@@ -51,8 +49,8 @@ Transcript turns contain `role` (`user` or `assistant`), `text`, and `at`.
 End preserves prior blockers and returns the captured transcript, which remains
 readable until session cleanup. Closing the MCP session marks unfinished runs
 blocked with `session closed before end`, waits for pending operations, releases
-connection reservations, and evicts that session's local runs without sending HTTP
-requests. Django conversation history remains available to subsequent runs.
+thread reservations, and evicts that session's local runs without sending HTTP
+requests. Run IDs and the local transcript are also lost on server restart.
 
 ## Voice: ordinary call with possible legacy-to-v2 handoff
 

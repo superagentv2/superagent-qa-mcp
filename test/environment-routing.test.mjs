@@ -8,11 +8,11 @@ import { loadVoiceConfig, registerVoiceTools } from "../dist/voice/voice-tools.j
 import { registerEvidenceTools } from "../dist/evidence.js";
 
 const variables = ["QA_TEXT_ASSISTANT_BASE_URL", "QA_TEXT_ASSISTANT_BEARER_TOKEN",
-  "QA_VOICE_BACKEND_URL", "QA_VOICE_API_KEY", "QA_VOICE_USER_ID", "QA_TEXT_CONNECTION_ID"];
-const connectionIds = { DEV: "11111111-1111-4111-8111-111111111111", STAGING: "22222222-2222-4222-8222-222222222222" };
-const legacyConnectionId = "33333333-3333-4333-8333-333333333333";
+  "QA_VOICE_BACKEND_URL", "QA_VOICE_API_KEY", "QA_VOICE_USER_ID", "QA_TEXT_THREAD_ID"];
+const threadIds = { DEV: "11111111-1111-4111-8111-111111111111", STAGING: "22222222-2222-4222-8222-222222222222" };
+const unsuffixedThreadId = "33333333-3333-4333-8333-333333333333";
 const settings = Object.fromEntries(variables.flatMap((name, i) =>
-  ["DEV", "STAGING"].map(env => [`${name}_${env}`, name === "QA_TEXT_CONNECTION_ID" ? connectionIds[env] : i === 0 || i === 2 ? `https://${env.toLowerCase()}.invalid/` : `${env}-${i}`])));
+  ["DEV", "STAGING"].map(env => [`${name}_${env}`, name === "QA_TEXT_THREAD_ID" ? threadIds[env] : i === 0 || i === 2 ? `https://${env.toLowerCase()}.invalid/` : `${env}-${i}`])));
 function environment(t, values = {}) {
   for (const key of [...variables.flatMap(name => [name, `${name}_DEV`, `${name}_STAGING`]), "QA_VOICE_TIME_ZONE"]) {
     const before = process.env[key];
@@ -54,7 +54,7 @@ test("text defaults to DEV; interleaved STAGING stays bound through send, transc
   const runs = new TextConversationRuns(config, async (url, init) => {
     requests.push({ url: String(url), ...init });
     assert.equal(init.method, "POST", "end and session close must not send HTTP requests");
-    return Response.json({ text: "Reply" });
+    return Response.json({ status: "completed", text: "Reply" });
   });
   const dev = runs.start("Default", "session");
   const staging = runs.start("Explicit", "session", "STAGING");
@@ -64,12 +64,12 @@ test("text defaults to DEV; interleaved STAGING stays bound through send, transc
   process.env.QA_TEXT_ASSISTANT_BASE_URL_STAGING = "https://changed.invalid/";
   config.textEnvironments.STAGING.textAssistantBaseUrl = "https://changed.invalid/";
   config.textEnvironments.STAGING.textAssistantBearerToken = "changed";
-  process.env.QA_TEXT_CONNECTION_ID_STAGING = "44444444-4444-4444-8444-444444444444";
-  config.textEnvironments.STAGING.textConnectionId = "44444444-4444-4444-8444-444444444444";
+  process.env.QA_TEXT_THREAD_ID_STAGING = "44444444-4444-4444-8444-444444444444";
+  config.textEnvironments.STAGING.textThreadId = "44444444-4444-4444-8444-444444444444";
   await runs.send(staging.runId, "Hello");
   await runs.send(dev.runId, "Hello");
-  assert.equal(JSON.parse(requests[0].body).conversation_id, settings.QA_TEXT_CONNECTION_ID_STAGING);
-  assert.equal(JSON.parse(requests[1].body).conversation_id, settings.QA_TEXT_CONNECTION_ID_DEV);
+  assert.equal(JSON.parse(requests[0].body).conversation_id, settings.QA_TEXT_THREAD_ID_STAGING);
+  assert.equal(JSON.parse(requests[1].body).conversation_id, settings.QA_TEXT_THREAD_ID_DEV);
   assert.equal(runs.transcript(staging.runId).environment, "STAGING");
   const end = await runs.end(staging.runId);
   assert.equal(end.environment, "STAGING");
@@ -133,17 +133,17 @@ for (const env of ["DEV", "STAGING"]) {
   }
 }
 
-test("legacy settings work only as DEV fallbacks; suffixed DEV takes precedence", async t => {
-  const legacy = Object.fromEntries(variables.map((name, i) => [name, name === "QA_TEXT_CONNECTION_ID" ? legacyConnectionId : i === 0 || i === 2 ? "https://legacy.invalid/" : `legacy-${i}`]));
+test("legacy service and voice settings fall back only in DEV; thread IDs require a suffix", async t => {
+  const legacy = Object.fromEntries(variables.map((name, i) => [name, name === "QA_TEXT_THREAD_ID" ? unsuffixedThreadId : i === 0 || i === 2 ? "https://legacy.invalid/" : `legacy-${i}`]));
   environment(t, legacy);
   let config = loadConfig();
   assert.equal(config.textEnvironments.DEV.textAssistantBaseUrl, legacy.QA_TEXT_ASSISTANT_BASE_URL);
   assert.equal(config.textEnvironments.DEV.textAssistantBearerToken, legacy.QA_TEXT_ASSISTANT_BEARER_TOKEN);
-  assert.equal(config.textConnectionId, legacy.QA_TEXT_CONNECTION_ID);
-  assert.equal(config.textEnvironments.DEV.textConnectionId, legacy.QA_TEXT_CONNECTION_ID);
+  assert.equal(config.textThreadId, "");
+  assert.equal(config.textEnvironments.DEV.textThreadId, "");
   assert.equal(config.textEnvironments.STAGING.textAssistantBaseUrl, "");
   assert.equal(config.textEnvironments.STAGING.textAssistantBearerToken, "");
-  assert.equal(config.textEnvironments.STAGING.textConnectionId, "");
+  assert.equal(config.textEnvironments.STAGING.textThreadId, "");
   assert.equal(loadVoiceConfig().backendUrl, legacy.QA_VOICE_BACKEND_URL);
   assert.equal(loadVoiceConfig().apiKey, legacy.QA_VOICE_API_KEY);
   assert.equal(loadVoiceConfig().userId, legacy.QA_VOICE_USER_ID);
@@ -151,7 +151,7 @@ test("legacy settings work only as DEV fallbacks; suffixed DEV takes precedence"
   assert.equal(loadVoiceConfig("STAGING").apiKey, "");
   assert.equal(loadVoiceConfig("STAGING").userId, "");
   const runs = new TextConversationRuns(config, async () => assert.fail("No HTTP"));
-  assert.equal(runs.start("Legacy DEV").state, "active");
+  assert.match(runs.start("Legacy DEV").blockedReason, /QA_TEXT_THREAD_ID_DEV/);
   assert.equal(runs.start("No STAGING", "local", "STAGING").state, "blocked");
   const f = voice();
   assert.equal((await f.calls.start("No STAGING", undefined, "STAGING")).status, "blocked");
@@ -160,9 +160,9 @@ test("legacy settings work only as DEV fallbacks; suffixed DEV takes precedence"
   config = loadConfig();
   assert.equal(config.textEnvironments.DEV.textAssistantBaseUrl, settings.QA_TEXT_ASSISTANT_BASE_URL_DEV);
   assert.equal(config.textEnvironments.DEV.textAssistantBearerToken, settings.QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV);
-  assert.equal(config.textConnectionId, settings.QA_TEXT_CONNECTION_ID_DEV);
-  assert.equal(config.textEnvironments.DEV.textConnectionId, settings.QA_TEXT_CONNECTION_ID_DEV);
-  assert.equal(config.textEnvironments.STAGING.textConnectionId, settings.QA_TEXT_CONNECTION_ID_STAGING);
+  assert.equal(config.textThreadId, settings.QA_TEXT_THREAD_ID_DEV);
+  assert.equal(config.textEnvironments.DEV.textThreadId, settings.QA_TEXT_THREAD_ID_DEV);
+  assert.equal(config.textEnvironments.STAGING.textThreadId, settings.QA_TEXT_THREAD_ID_STAGING);
   assert.equal(loadVoiceConfig().backendUrl, settings.QA_VOICE_BACKEND_URL_DEV);
   assert.equal(loadVoiceConfig().apiKey, settings.QA_VOICE_API_KEY_DEV);
   assert.equal(loadVoiceConfig().userId, settings.QA_VOICE_USER_ID_DEV);
@@ -194,20 +194,26 @@ test("capabilities report text/voice config presence per environment without lea
   const payload = JSON.parse(result.content[0].text);
   assert.deepEqual(payload.environments.map(e => [e.environment, e.text, e.voice]), [["DEV", true, false], ["STAGING", false, true]]);
   assert.doesNotMatch(result.content[0].text, /invalid|STAGING-3|DEV-1/);
+
+  process.env.QA_TEXT_THREAD_ID_DEV = "";
+  process.env.QA_TEXT_THREAD_ID_STAGING = "not-a-uuid";
+  process.env.QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING = settings.QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING;
+  const invalid = await s.tools.get("qa_data_capabilities_get").callback();
+  assert.deepEqual(JSON.parse(invalid.content[0].text).environments.map(e => e.text), [false, false]);
 });
 
 
-test("text connection settings trim whitespace and never borrow DEV identifiers for STAGING", t => {
-  environment(t, { ...settings, QA_TEXT_CONNECTION_ID: ` ${legacyConnectionId} `,
-    QA_TEXT_CONNECTION_ID_DEV: ` ${connectionIds.DEV} `, QA_TEXT_CONNECTION_ID_STAGING: ` ${connectionIds.STAGING} ` });
+test("text thread settings trim whitespace and never borrow DEV identifiers for STAGING", t => {
+  environment(t, { ...settings, QA_TEXT_THREAD_ID: ` ${unsuffixedThreadId} `,
+    QA_TEXT_THREAD_ID_DEV: ` ${threadIds.DEV} `, QA_TEXT_THREAD_ID_STAGING: ` ${threadIds.STAGING} ` });
   let config = loadConfig();
-  assert.equal(config.textConnectionId, connectionIds.DEV);
-  assert.equal(config.textEnvironments.DEV.textConnectionId, connectionIds.DEV);
-  assert.equal(config.textEnvironments.STAGING.textConnectionId, connectionIds.STAGING);
-  process.env.QA_TEXT_CONNECTION_ID_DEV = " ";
-  process.env.QA_TEXT_CONNECTION_ID_STAGING = " ";
+  assert.equal(config.textThreadId, threadIds.DEV);
+  assert.equal(config.textEnvironments.DEV.textThreadId, threadIds.DEV);
+  assert.equal(config.textEnvironments.STAGING.textThreadId, threadIds.STAGING);
+  process.env.QA_TEXT_THREAD_ID_DEV = " ";
+  process.env.QA_TEXT_THREAD_ID_STAGING = " ";
   config = loadConfig();
-  assert.equal(config.textConnectionId, legacyConnectionId);
-  assert.equal(config.textEnvironments.DEV.textConnectionId, legacyConnectionId);
-  assert.equal(config.textEnvironments.STAGING.textConnectionId, "");
+  assert.equal(config.textThreadId, "");
+  assert.equal(config.textEnvironments.DEV.textThreadId, "");
+  assert.equal(config.textEnvironments.STAGING.textThreadId, "");
 });

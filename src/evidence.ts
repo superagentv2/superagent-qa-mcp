@@ -10,7 +10,10 @@ const roomId = z.string().min(1).max(255).regex(/^[a-zA-Z0-9_-]+$/);
 const uuid = z.string().uuid();
 const pageSize = z.number().int().min(1).max(100).default(25);
 const textPage = z.number().int().min(0).max(1_000_000).default(0);
-const textId = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+const textSessionsPath = "/v1/admin/text-sessions";
+const messageIdString = z.string().regex(/^[1-9]\d{0,18}$/)
+  .refine(id => id.length < 19 || id <= "9223372036854775807", "ID exceeds signed 64-bit range");
+const messageIdInput = z.union([messageIdString, z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)]);
 const clerkUserId = z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/);
 const schemas: Record<Environment, string> = {
   DEV: "superagent_dev_schema",
@@ -105,7 +108,13 @@ async function backend(env: Environment, path: string, allowNotFound = false): P
   });
   if (response.status === 404 && allowNotFound) return null;
   if (!response.ok) throw new Error("Evidence backend request failed");
-  return response.json();
+  if (!path.startsWith(`${textSessionsPath}/`)) return response.json();
+  return JSON.parse(await response.text(), (_key, value, context?: { source: string }) => {
+    if (typeof value !== "number" || !Number.isInteger(value) || Number.isSafeInteger(value)) return value;
+    // Spring writes bigint columns as bare decimal numbers. Recover their exact digits.
+    if (!context) throw new Error("Text evidence requires JSON parsing with source context");
+    return /^-?\d+$/.test(context.source) ? context.source : value;
+  });
 }
 
 function textDebugLink(value: string) {
@@ -113,7 +122,7 @@ function textDebugLink(value: string) {
   try { url = new URL(value); }
   catch { throw new Error("Invalid text session debug link"); }
   if (!/^https?:$/.test(url.protocol)) throw new Error("Invalid text session debug link");
-  const match = /^\/admin\/text-sessions\/([^/]+)\/([1-9][0-9]*)\/?$/.exec(url.pathname);
+  const match = /^\/admin\/text-sessions\/([^/]+)\/([^/]+)\/?$/.exec(url.pathname);
   if (!match || url.searchParams.getAll("message").length > 1) {
     throw new Error("Invalid text session debug link");
   }
@@ -121,12 +130,15 @@ function textDebugLink(value: string) {
   try { userId = decodeURIComponent(match[1]); }
   catch { throw new Error("Invalid text session debug link"); }
   if (!clerkUserId.safeParse(userId).success) throw new Error("Invalid text session debug link");
-  const sessionId = Number(match[2]);
-  if (!Number.isSafeInteger(sessionId)) throw new Error("Invalid text session debug link");
-  const messageParam = url.searchParams.get("message");
-  const messageId = messageParam === null ? null : Number(messageParam);
-  if (messageParam !== null && (!/^[1-9][0-9]*$/.test(messageParam)
-      || !Number.isSafeInteger(messageId))) throw new Error("Invalid text session debug link");
+  const sessionId = match[2];
+  if (/^\d+$/.test(sessionId)) {
+    throw new Error("Invalid text session debug link: legacy numeric session ID. Use a thread UUID.");
+  }
+  const messageId = url.searchParams.get("message");
+  if (!uuid.safeParse(sessionId).success
+      || (messageId !== null && !messageIdString.safeParse(messageId).success)) {
+    throw new Error("Invalid text session debug link");
+  }
   return { userId, sessionId, messageId };
 }
 function fields(layout: any) {
@@ -139,53 +151,56 @@ function fields(layout: any) {
 
 export function registerEvidenceTools(server: McpServer) {
   server.tool("qa_data_capabilities_get", "Show configured DEV/STAGING evidence sources and read-only tool scope", {},
-    async () => result({ environments: (["DEV", "STAGING"] as const).map((env) => ({
-      environment: env, production_data: env === "STAGING", database: Boolean(settings(env).databaseUrl),
-      backend: Boolean(settings(env).backendUrl && settings(env).backendToken),
-      text: Boolean(loadTextConfig(env).textAssistantBaseUrl && loadTextConfig(env).textAssistantBearerToken),
-      voice: Boolean(loadVoiceConfig(env).backendUrl && loadVoiceConfig(env).apiKey && loadVoiceConfig(env).userId),
-    })), access: "read-only", shared_mcp_token: true }));
+    async () => result({ environments: (["DEV", "STAGING"] as const).map((env) => {
+      const text = loadTextConfig(env);
+      return {
+        environment: env, production_data: env === "STAGING", database: Boolean(settings(env).databaseUrl),
+        backend: Boolean(settings(env).backendUrl && settings(env).backendToken),
+        text: Boolean(text.textAssistantBaseUrl && text.textAssistantBearerToken && uuid.safeParse(text.textThreadId).success),
+        voice: Boolean(loadVoiceConfig(env).backendUrl && loadVoiceConfig(env).apiKey && loadVoiceConfig(env).userId),
+      };
+    }), access: "read-only", shared_mcp_token: true }));
 
-  server.tool("qa_text_users_list", "Page through VAREA users with archived WhatsApp links", {
+  server.tool("qa_text_users_list", "Page through VAREA users with assistant threads", {
     environment, page: textPage, size: pageSize,
   }, async (a) => safe(async () => ({ environment: a.environment, source: "admin_text_sessions_api",
-    ...await backend(a.environment, `/v1/admin/text-sessions/users?page=${a.page}&size=${a.size}`) as object })));
+    ...await backend(a.environment, `${textSessionsPath}/users?page=${a.page}&size=${a.size}`) as object })));
 
-  server.tool("qa_text_user_links_list", "Page through a VAREA user's current and unlinked WhatsApp senders", {
+  server.tool("qa_text_user_links_list", "List a VAREA user's assistant thread", {
     environment, user_clerk_id: clerkUserId, page: textPage, size: pageSize,
   }, async (a) => safe(async () => ({ environment: a.environment, user_clerk_id: a.user_clerk_id,
     source: "admin_text_sessions_api",
-    ...await backend(a.environment, `/v1/admin/text-sessions/users/${encodeURIComponent(a.user_clerk_id)}/sessions?page=${a.page}&size=${a.size}`) as object })));
+    ...await backend(a.environment, `${textSessionsPath}/users/${encodeURIComponent(a.user_clerk_id)}/sessions?page=${a.page}&size=${a.size}`) as object })));
 
-  server.tool("qa_text_link_get", "Read one WhatsApp sender's cumulative link identity and unlink/relink episodes", {
-    environment, session_id: textId,
+  server.tool("qa_text_link_get", "Read one assistant thread and its channel bindings", {
+    environment, session_id: uuid,
   }, async (a) => safe(async () => {
-    const base = `/v1/admin/text-sessions/${a.session_id}`;
+    const base = `${textSessionsPath}/${a.session_id}`;
     const session = await backend(a.environment, base, true);
     return { environment: a.environment, source: "admin_text_sessions_api", session,
       episodes: session ? await backend(a.environment, `${base}/episodes`) : [] };
   }));
 
-  server.tool("qa_text_interactions_list", "Page newest first through one WhatsApp sender's interaction summaries", {
-    environment, session_id: textId, page: textPage, size: pageSize,
-    anchor_id: textId.optional(),
+  server.tool("qa_text_interactions_list", "Page newest first through an assistant thread's messages", {
+    environment, session_id: uuid, page: textPage, size: pageSize,
+    anchor_id: messageIdInput.optional(),
   }, async (a) => safe(async () => ({ environment: a.environment, session_id: a.session_id,
     source: "admin_text_sessions_api",
-    ...await backend(a.environment, `/v1/admin/text-sessions/${a.session_id}/messages?page=${a.page}&size=${a.size}`
+    ...await backend(a.environment, `${textSessionsPath}/${a.session_id}/messages?page=${a.page}&size=${a.size}`
       + (a.anchor_id === undefined ? "" : `&anchorId=${a.anchor_id}`)) as object })));
 
-  server.tool("qa_text_interaction_get", "Read one incoming message, response, lifecycle events and AI trace", {
-    environment, session_id: textId, message_id: textId,
+  server.tool("qa_text_interaction_get", "Read one message with payload, metadata and available AI trace", {
+    environment, session_id: uuid, message_id: messageIdInput,
   }, async (a) => safe(async () => ({ environment: a.environment, session_id: a.session_id,
     source: "admin_text_sessions_api",
     interaction: await backend(a.environment,
-      `/v1/admin/text-sessions/${a.session_id}/messages/${a.message_id}`, true) })));
+      `${textSessionsPath}/${a.session_id}/messages/${a.message_id}`, true) })));
 
-  server.tool("qa_text_debug_link_get", "Resolve a copied Text Sessions link to its sender and optional interaction trace", {
+  server.tool("qa_text_debug_link_get", "Resolve a copied Text Sessions link to its thread and optional message detail", {
     environment, debug_url: z.string().min(1).max(2048),
   }, async (a) => safe(async () => {
     const { userId, sessionId, messageId } = textDebugLink(a.debug_url);
-    const base = `/v1/admin/text-sessions/${sessionId}`;
+    const base = `${textSessionsPath}/${sessionId}`;
     const session = await backend(a.environment, base, true) as Record<string, unknown> | null;
     if (!session) return { environment: a.environment, source: "admin_text_sessions_api",
       user_clerk_id: userId, session_id: sessionId, message_id: messageId, session: null };
