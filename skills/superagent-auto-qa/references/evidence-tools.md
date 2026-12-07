@@ -72,3 +72,19 @@ All tools return full relevant evidence within bounded pages. They never
 return reusable signed download URLs or backend/database credentials. Cite
 the environment, room/version ID, source tool, cursor/page, and any
 `unavailable` or `truncated` flag when reporting conclusions.
+
+## DEV QA text account evidence
+
+The following reads target the Spring-bound QA account. Pass
+`environment: "DEV"` and optionally the expected thread UUID as `threadId`.
+Responses are capped at 64 KiB.
+
+- `qa_text_profile_get` returns the QA account's BBA profile fields.
+- `qa_text_bba_contacts_search` takes `query` and returns up to 10 matches by name.
+- `qa_text_active_document_get` returns active BBA document status, revision, and saved fields.
+- `qa_text_turn_actions_list` takes the `turnId` from `text_conversation_send`
+  and returns recorded tool actions and outcomes.
+
+Pass the returned `nextCursor` as `cursor` for another document or turn-actions
+page. Preserve omitted or truncated evidence indicators. Use the Text Sessions
+tools above for full message detail.

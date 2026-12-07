@@ -1,12 +1,34 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { Environment, QaMcpConfig } from "../config.js";
+import type { Environment, EvidenceBackendConfig } from "../config.js";
 import { result } from "../evidence.js";
-import { appendLog, capLogMessage, summarizeTraceEvent, type InteractionLog } from "./logs.js";
+import { appendLog, capLogMessage, type InteractionLog } from "./logs.js";
+import { TextBackendClient, TextBackendError } from "./text-client.js";
 
-type TextConfig = Partial<Pick<QaMcpConfig, "textAssistantBaseUrl" | "textAssistantBearerToken" | "textThreadId" | "textEnvironments">>;
-type Binding = { baseUrl?: URL; token: string; threadId: string; configProblem?: string };
+const TURN_TIMEOUT_MS = 450_000;
+const POLL_INTERVAL_MS = 1_000;
+const MAX_MESSAGE_LENGTH = 8_000;
+const uuid = z.string().uuid();
+const dev = z.literal("DEV");
+const messageId = z.string().regex(/^[1-9]\d{0,18}$/);
+const turnResponse = z.object({
+  threadId: uuid,
+  turnId: uuid,
+  userMessageId: messageId,
+  assistantMessageId: messageId.nullable(),
+  state: z.enum(["QUEUED", "GENERATING", "READY", "SENDING", "COMPLETED",
+    "FAILED", "INTERRUPTED", "STOPPED", "CANCELLED", "UNCERTAIN"]),
+  reply: z.string().nullable(),
+  lastEventSeq: z.number().int().nonnegative(),
+  toolCardIds: z.array(messageId).max(50).default([]),
+  failureReason: z.string().regex(/^[a-z][a-z0-9_]{0,79}$/).nullish(),
+});
+type Turn = z.infer<typeof turnResponse>;
+const pendingStates = new Set<Turn["state"]>(["QUEUED", "GENERATING", "READY", "SENDING"]);
+const profileIdentity = z.object({ threadId: uuid });
+
 type EndResult = {
   runId: string;
   environment: Environment;
@@ -16,67 +38,49 @@ type EndResult = {
   blockedReason?: string;
 };
 type Run = Pick<EndResult, "runId" | "environment" | "transcript" | "logs" | "blockedReason"> & {
-  binding: Binding;
   conversationId: string;
   sessionId: string;
-  pending?: Promise<void>;
-  release?: () => void;
-  busy: boolean;
+  operation?: { controller: AbortController; done: Promise<void> };
   final?: EndResult;
 };
 
 class RunInputError extends Error {}
 
-const diagnosticIdentifier = z.string().regex(/^[a-z][a-z0-9_]{0,79}$/);
-
 /** Process-wide storage; each run is owned and evicted by its MCP session. */
 export class TextConversationRuns {
   private readonly runs = new Map<string, Run>();
   private readonly threadOwners = new Map<string, string>();
-  constructor(private readonly config: TextConfig, private readonly request: typeof fetch = fetch) {}
+  private readonly backend: TextBackendClient;
+  private readonly turnTimeoutMs: number;
+  private readonly pollIntervalMs: number;
 
-  private bind(environment: Environment): Binding {
-    const config = this.config.textEnvironments?.[environment]
-      ?? (environment === "DEV" ? this.config : {});
-    const binding: Binding = { token: config.textAssistantBearerToken?.trim() ?? "",
-      threadId: config.textThreadId?.trim().toLowerCase() ?? "" };
-    const missing = [
-      ...(!config.textAssistantBaseUrl?.trim() ? [`QA_TEXT_ASSISTANT_BASE_URL_${environment}`] : []),
-      ...(!binding.token ? [`QA_TEXT_ASSISTANT_BEARER_TOKEN_${environment}`] : []),
-      ...(!binding.threadId ? [`QA_TEXT_THREAD_ID_${environment}`] : []),
-    ];
-    if (missing.length) {
-      binding.configProblem = `${environment} text client is not configured: set ${missing.join(", ")}`;
-      return binding;
-    }
-    if (!z.string().uuid().safeParse(binding.threadId).success) {
-      binding.configProblem = `QA_TEXT_THREAD_ID_${environment} must be a UUID`;
-      return binding;
-    }
-    try {
-      const url = new URL(config.textAssistantBaseUrl!);
-      if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
-      url.pathname = `${url.pathname.replace(/\/+$/, "")}/`;
-      binding.baseUrl = url;
-    } catch {
-      binding.configProblem = `QA_TEXT_ASSISTANT_BASE_URL_${environment} must be an HTTP(S) base URL without credentials, query, or fragment`;
-    }
-    return binding;
+  constructor(config: EvidenceBackendConfig, request: typeof fetch = fetch,
+              timing: { turnTimeoutMs?: number; pollIntervalMs?: number } = {}) {
+    this.backend = new TextBackendClient(config, request);
+    this.turnTimeoutMs = Math.min(timing.turnTimeoutMs ?? TURN_TIMEOUT_MS, TURN_TIMEOUT_MS);
+    this.pollIntervalMs = timing.pollIntervalMs ?? POLL_INTERVAL_MS;
   }
 
-  start(scenario: string, sessionId = "local", environment: Environment = "DEV") {
+  async start(scenario: string, sessionId = "local", environment: Environment = "DEV", signal?: AbortSignal) {
     if (!scenario.trim()) throw new RunInputError("Scenario must be nonempty");
-    const binding = this.bind(environment);
-    const run: Run = { runId: randomUUID(), conversationId: binding.threadId, sessionId, environment,
-      binding,
-      transcript: [], logs: [], busy: false };
-    if (binding.configProblem) this.block(run, binding.configProblem);
-    else {
-      const owner = this.threadOwners.get(run.conversationId);
-      if (owner) this.block(run, `Thread already has open run ${owner}; end that run first`);
-      else this.threadOwners.set(run.conversationId, run.runId);
-    }
+    if (environment !== "DEV") throw new RunInputError("Text QA is available only in DEV");
+    const run: Run = { runId: randomUUID(), conversationId: "", sessionId, environment,
+      transcript: [], logs: [] };
     this.runs.set(run.runId, run);
+
+    await this.operate(run, signal, async operationSignal => {
+      try {
+        const profile = profileIdentity.safeParse(await this.backend.call("profile", { signal: operationSignal }));
+        operationSignal.throwIfAborted();
+        if (!profile.success) throw new TextBackendError("Spring QA profile did not identify a valid thread");
+        run.conversationId = profile.data.threadId;
+        const owner = this.threadOwners.get(run.conversationId);
+        if (owner) this.block(run, `Thread already has open run ${owner}; end that run first`);
+        else this.threadOwners.set(run.conversationId, run.runId);
+      } catch (error) {
+        this.block(run, this.reason("Text start", error, operationSignal));
+      }
+    });
     return this.identity(run);
   }
 
@@ -85,54 +89,58 @@ export class TextConversationRuns {
     return structuredClone({ ...this.identity(run), transcript: run.transcript });
   }
 
-  async send(runId: string, message: string) {
+  async send(runId: string, message: string, signal?: AbortSignal) {
     const run = this.get(runId);
     this.assertIdle(run);
     if (run.final) throw new RunInputError("Conversation has ended");
-    if (!message.trim()) throw new RunInputError("Message must be nonempty");
-    if (run.blockedReason) return { ...this.identity(run), reply: null };
-    this.beginOperation(run);
-    run.transcript.push({ role: "user", text: message, at: new Date().toISOString() });
-    const turnId = randomUUID();
-    try {
-      const response = await this.request(new URL("internal/text-assistant/v2/respond/", run.binding.baseUrl), {
-        method: "POST", redirect: "error",
-        headers: { Authorization: `Bearer ${run.binding.token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ conversation_id: run.conversationId, turn_id: turnId,
-          channel: "whatsapp", focus: null, events: true,
-          messages: run.transcript.map(turn => ({ role: turn.role, content: turn.text })) }),
-      });
-      this.log(run, "info", `Respond HTTP ${response.status}; turn_id=${turnId}`);
-      // Parse error traces too; never retain arbitrary error bodies or provider errors.
-      const body = await response.json().catch((error: unknown) => {
-        if (error instanceof SyntaxError) return null;
-        throw error;
-      });
-      this.captureTrace(run, body?.trace);
-      if (!response.ok) {
-        const code = diagnosticIdentifier.safeParse(body?.error);
-        const detail = code.success ? ` (${code.data})` : "";
-        this.block(run, `Text response failed with HTTP ${response.status}${detail}; turn_id=${turnId}`);
-      } else if (body?.status === "interrupted") {
-        const tools = Array.isArray(body.completed_tools)
-          ? body.completed_tools.slice(0, 10).filter((tool: unknown) => diagnosticIdentifier.safeParse(tool).success)
-          : [];
-        if (tools.length) this.log(run, "info", `Completed tools: ${tools.join(", ")}`);
-        this.block(run, `Text turn interrupted; turn_id=${turnId}`);
-      } else if (body?.status !== "completed") {
-        this.block(run, `Text response did not contain a valid turn status; turn_id=${turnId}`);
-      } else if (typeof body.text !== "string" || !body.text.trim()) {
-        this.block(run, `Text response did not contain nonempty text; turn_id=${turnId}`);
-      } else {
-        run.transcript.push({ role: "assistant", text: body.text, at: new Date().toISOString() });
-        return { ...this.identity(run), reply: body.text };
-      }
-    } catch (error) {
-      this.block(run, this.transportReason("Text response", error));
-    } finally {
-      this.finishOperation(run);
+    if (!message.trim() || message.length > MAX_MESSAGE_LENGTH) {
+      throw new RunInputError(`Message must contain 1 to ${MAX_MESSAGE_LENGTH} characters and be nonblank`);
     }
-    return { ...this.identity(run), reply: null };
+    if (run.blockedReason) return { ...this.identity(run), reply: null };
+    return this.operate(run, signal, async operationSignal => {
+      const deadline = AbortSignal.timeout(this.turnTimeoutMs);
+      const waitSignal = AbortSignal.any([operationSignal, deadline]);
+      const query = { threadId: run.conversationId };
+      const clientMessageId = randomUUID();
+      let turn: Turn | undefined;
+      let turnStatus: Turn["state"] | "TIMEOUT" | "CANCELLED" | undefined;
+      try {
+        waitSignal.throwIfAborted();
+        run.transcript.push({ role: "user", text: message, at: new Date().toISOString() });
+        turn = this.parseTurn(await this.backend.call("turns", {
+          body: { clientMessageId, message }, query, signal: waitSignal,
+        }), run.conversationId);
+        this.log(run, "info", `Spring QA turn accepted: turn_id=${turn.turnId}`);
+        while (pendingStates.has(turn.state)) {
+          await delay(this.pollIntervalMs, undefined, { signal: waitSignal });
+          const next = this.parseTurn(await this.backend.call(`turns/${turn.turnId}`, {
+            query, signal: waitSignal,
+          }), run.conversationId);
+          if (next.turnId !== turn.turnId || next.userMessageId !== turn.userMessageId) {
+            throw new TextBackendError("Spring QA turn lookup returned mismatched evidence IDs");
+          }
+          turn = next;
+        }
+        waitSignal.throwIfAborted();
+        turnStatus = turn.state;
+        if (turn.state === "COMPLETED" && turn.reply?.trim() && turn.assistantMessageId) {
+          run.transcript.push({ role: "assistant", text: turn.reply, at: new Date().toISOString() });
+          this.log(run, "info", `Spring QA turn completed: turn_id=${turn.turnId}`);
+          return { ...this.identity(run), ...this.turnEvidence(turn), clientMessageId, turnStatus, reply: turn.reply };
+        }
+        const detail = turn.state === "COMPLETED" ? "completed without a persisted assistant reply"
+          : `ended with state ${turn.state}${turn.failureReason ? ` (${turn.failureReason})` : ""}`;
+        this.block(run, `Spring QA turn ${detail}; turn_id=${turn.turnId}`);
+      } catch (error) {
+        turnStatus = operationSignal.aborted ? "CANCELLED" : deadline.aborted ? "TIMEOUT" : turn?.state;
+        this.block(run, `${this.reason("Text turn wait", error, waitSignal)}${turn ? `; turn_id=${turn.turnId}` : ""}`);
+      }
+      return { ...this.identity(run), ...this.turnEvidence(turn), clientMessageId, turnStatus, reply: null };
+    });
+  }
+
+  async read(path: string, query: Record<string, string | undefined>, signal?: AbortSignal) {
+    return this.backend.call(path, { query, signal });
   }
 
   async end(runId: string): Promise<EndResult> {
@@ -144,17 +152,29 @@ export class TextConversationRuns {
 
   async closeSession(sessionId: string): Promise<EndResult[]> {
     const owned = [...this.runs.values()].filter(run => run.sessionId === sessionId);
-    // Evict synchronously so no new operation can race session cleanup.
     for (const run of owned) {
       this.runs.delete(run.runId);
       if (!run.final) this.block(run, "session closed before end");
+      run.operation?.controller.abort();
     }
     return Promise.all(owned.map(async run => {
-      // Keep the thread reserved until its pending POST settles.
-      await run.pending;
+      await run.operation?.done;
       if (run.final) return structuredClone(run.final);
       return this.endRun(run);
     }));
+  }
+
+  private parseTurn(value: unknown, threadId: string) {
+    const turn = turnResponse.safeParse(value);
+    if (!turn.success || turn.data.threadId !== threadId) {
+      throw new TextBackendError("Spring returned an invalid QA turn or an unexpected thread");
+    }
+    return turn.data;
+  }
+
+  private turnEvidence(turn: Turn | undefined) {
+    return turn ? { turnId: turn.turnId, userMessageId: turn.userMessageId, assistantMessageId: turn.assistantMessageId,
+      toolCardIds: turn.toolCardIds, lastEventSeq: turn.lastEventSeq } : {};
   }
 
   private endRun(run: Run): EndResult {
@@ -165,16 +185,18 @@ export class TextConversationRuns {
     return structuredClone(run.final);
   }
 
-  private beginOperation(run: Run) {
-    run.busy = true;
-    run.pending = new Promise(resolve => { run.release = resolve; });
-  }
-
-  private finishOperation(run: Run) {
-    run.busy = false;
-    run.release?.();
-    delete run.release;
-    delete run.pending;
+  private async operate<T>(run: Run, signal: AbortSignal | undefined, action: (signal: AbortSignal) => Promise<T>) {
+    const controller = new AbortController();
+    let release!: () => void;
+    const done = new Promise<void>(resolve => { release = resolve; });
+    run.operation = { controller, done };
+    try {
+      const operationSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      return await action(operationSignal);
+    } finally {
+      delete run.operation;
+      release();
+    }
   }
 
   private get(runId: string): Run {
@@ -184,7 +206,7 @@ export class TextConversationRuns {
   }
 
   private assertIdle(run: Run) {
-    if (run.busy) throw new RunInputError("A conversation operation is already in progress");
+    if (run.operation) throw new RunInputError("A conversation operation is already in progress");
   }
 
   private identity(run: Run) {
@@ -197,61 +219,72 @@ export class TextConversationRuns {
     appendLog(run.logs, { source: "text-client", level, message, at: new Date().toISOString() });
   }
 
-  // Django text-client failures do not establish a codex-http-adapter failure.
   private block(run: Run, evidence: string) {
     run.blockedReason = capLogMessage(run.blockedReason ? `${run.blockedReason}; ${evidence}` : evidence);
     this.log(run, "error", evidence);
   }
 
-  private transportReason(operation: string, error: unknown): string {
-    const timeout = error instanceof Error && /TimeoutError|AbortError/.test(error.name);
-    return `${operation} ${timeout ? "timed out or was aborted" : "failed at the network/transport layer"}; check service availability and server configuration`;
-  }
-
-  private captureTrace(run: Run, trace: unknown) {
-    if (!trace || typeof trace !== "object") return;
-    const { events, omitted_events } = trace as { events?: unknown; omitted_events?: unknown };
-    for (const event of Array.isArray(events) ? events : []) {
-      if (!event || typeof event !== "object") continue;
-      const item = event as { kind?: unknown; name?: unknown; at?: unknown };
-      const message = JSON.parse(result({ message: summarizeTraceEvent(event) }).content[0].text).message as string;
-      const timestamp = typeof item.at === "string" && item.at.length <= 40 ? Date.parse(item.at) : NaN;
-      appendLog(run.logs, { source: "django-text-trace", level: "info", message,
-        at: Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : new Date().toISOString() });
-    }
-    if (typeof omitted_events === "number" && Number.isFinite(omitted_events) && omitted_events > 0) {
-      this.log(run, "warn", `Django trace omitted ${omitted_events} events`);
-    }
+  private reason(operation: string, error: unknown, signal: AbortSignal) {
+    const name = signal.aborted ? (signal.reason as { name?: string } | undefined)?.name
+      : error instanceof Error ? error.name : undefined;
+    if (name === "TimeoutError") return `${operation} timed out`;
+    if (signal.aborted || name === "AbortError") return `${operation} was cancelled`;
+    if (error instanceof TextBackendError) return error.message;
+    return `${operation} failed at the network/transport layer; check service availability and server configuration`;
   }
 }
 
 export function registerTextTools(server: McpServer, runs: TextConversationRuns, sessionId = randomUUID()) {
   let closed = false;
+  const session = new AbortController();
   const previous = server.server.onclose;
   server.server.onclose = async () => {
     closed = true;
+    session.abort();
     previous?.();
     await runs.closeSession(sessionId);
   };
-  const runId = z.string().uuid();
   const nonempty = z.string().refine(value => value.trim().length > 0, "Must be nonempty");
+  const message = z.string().max(MAX_MESSAGE_LENGTH).refine(value => value.trim().length > 0, "Must be nonempty");
   const call = async (action: () => unknown) => {
     try {
       if (closed) throw new RunInputError("MCP session is closed");
       return result(await action());
-    }
-    catch (error) {
+    } catch (error) {
       return { isError: true, content: [{ type: "text" as const,
-        text: error instanceof RunInputError ? error.message : "Text QA operation failed; check server logs" }] };
+        text: error instanceof RunInputError || error instanceof TextBackendError
+          ? error.message : "Text QA operation failed; check server logs" }] };
     }
   };
-  server.tool("text_conversation_start", "Start a direct Django v2 text conversation in DEV (default) or STAGING (production data). Does not exercise WhatsApp delivery.",
-    { scenario: nonempty, environment: z.enum(["DEV", "STAGING"]).default("DEV") },
-    async ({ scenario, environment }) => call(() => runs.start(scenario, sessionId, environment)));
-  server.tool("text_conversation_send", "Send one user message and append Django's reply. Await each send before sending another. Client or service failures block the run.",
-    { runId, message: nonempty }, async ({ runId, message }) => call(() => runs.send(runId, message)));
+  const sessionSignal = (signal?: AbortSignal) => signal ? AbortSignal.any([session.signal, signal]) : session.signal;
+  server.tool("text_conversation_start", "Start a DEV WhatsApp-channel QA run with delivery suppressed.",
+    { scenario: nonempty, environment: dev.default("DEV") },
+    async ({ scenario, environment }, extra) => call(() => runs.start(scenario, sessionId, environment, sessionSignal(extra?.signal))));
+  server.tool("text_conversation_send", "Send one QA message and wait for the reply and turn evidence.",
+    { runId: uuid, message }, async ({ runId, message }, extra) =>
+      call(() => runs.send(runId, message, sessionSignal(extra?.signal))));
   server.tool("text_conversation_transcript", "Read the ordered user/assistant conversation transcript.",
-    { runId }, async ({ runId }) => call(() => runs.transcript(runId)));
-  server.tool("text_conversation_end", "End the run and return its transcript and short logs. The Django conversation stays open.",
-    { runId }, async ({ runId }) => call(() => runs.end(runId)));
+    { runId: uuid }, async ({ runId }) => call(() => runs.transcript(runId)));
+  server.tool("text_conversation_end", "End the QA run and return its transcript and logs.",
+    { runId: uuid }, async ({ runId }) => call(() => runs.end(runId)));
+
+  const scope = { environment: dev, threadId: uuid.optional() };
+  const cursor = z.string().min(1).max(512).optional();
+  const read = (environment: "DEV", path: string, query: Record<string, string | undefined>, signal?: AbortSignal) =>
+    call(() => {
+      if (environment !== "DEV") throw new RunInputError("Text QA is available only in DEV");
+      return runs.read(path, query, sessionSignal(signal));
+    });
+  server.tool("qa_text_profile_get", "Read the QA account’s BBA profile fields.", scope,
+    async ({ environment, threadId }, extra) => read(environment, "profile", { threadId }, extra?.signal));
+  server.tool("qa_text_bba_contacts_search", "Find up to 10 BBA contacts by name.",
+    { ...scope, query: z.string().trim().min(2).max(100) },
+    async ({ environment, threadId, query }, extra) => read(environment, "contacts", { threadId, query }, extra?.signal));
+  server.tool("qa_text_active_document_get", "Read the active BBA document’s status and saved fields.",
+    { ...scope, cursor },
+    async ({ environment, threadId, cursor }, extra) => read(environment, "active-document", { threadId, cursor }, extra?.signal));
+  server.tool("qa_text_turn_actions_list", "Read recorded tool actions and outcomes for a QA turn.",
+    { ...scope, turnId: uuid, cursor },
+    async ({ environment, threadId, turnId, cursor }, extra) =>
+      read(environment, `turns/${turnId}/actions`, { threadId, cursor }, extra?.signal));
 }

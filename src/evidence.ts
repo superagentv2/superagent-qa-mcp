@@ -1,7 +1,8 @@
 import { Pool, type PoolClient } from "pg";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { loadTextConfig, loadVoiceConfig } from "./config.js";
+import { loadEvidenceBackendConfig, loadVoiceConfig } from "./config.js";
+import { textBackendUrl } from "./qa-run/text-client.js";
 import { databasePoolConfig } from "./database-connection.js";
 
 type Environment = "DEV" | "STAGING";
@@ -25,8 +26,7 @@ function settings(env: Environment) {
   const suffix = env === "DEV" ? "DEV" : "STAGING";
   return {
     databaseUrl: process.env[`EVIDENCE_${suffix}_DATABASE_URL`]?.trim(),
-    backendUrl: process.env[`EVIDENCE_${suffix}_BACKEND_URL`]?.trim(),
-    backendToken: process.env[`EVIDENCE_${suffix}_BACKEND_TOKEN`]?.trim(),
+    ...loadEvidenceBackendConfig(env),
   };
 }
 
@@ -152,12 +152,20 @@ function fields(layout: any) {
 export function registerEvidenceTools(server: McpServer) {
   server.tool("qa_data_capabilities_get", "Show configured DEV/STAGING evidence sources and read-only tool scope", {},
     async () => result({ environments: (["DEV", "STAGING"] as const).map((env) => {
-      const text = loadTextConfig(env);
+      const sources = settings(env);
+      const voice = loadVoiceConfig(env);
+      let text = false;
+      if (env === "DEV") {
+        try {
+          textBackendUrl(sources);
+          text = true;
+        } catch { /* Text is unavailable with missing or invalid configuration. */ }
+      }
       return {
-        environment: env, production_data: env === "STAGING", database: Boolean(settings(env).databaseUrl),
-        backend: Boolean(settings(env).backendUrl && settings(env).backendToken),
-        text: Boolean(text.textAssistantBaseUrl && text.textAssistantBearerToken && uuid.safeParse(text.textThreadId).success),
-        voice: Boolean(loadVoiceConfig(env).backendUrl && loadVoiceConfig(env).apiKey && loadVoiceConfig(env).userId),
+        environment: env, production_data: env === "STAGING", database: Boolean(sources.databaseUrl),
+        backend: Boolean(sources.backendUrl && sources.backendToken),
+        text,
+        voice: Boolean(voice.backendUrl && voice.apiKey && voice.userId),
       };
     }), access: "read-only", shared_mcp_token: true }));
 
