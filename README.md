@@ -16,12 +16,6 @@ npm run dev
 ```env
 QA_RUNNER_URL=http://localhost:8090
 QA_RUNNER_TOKEN=
-QA_TEXT_ASSISTANT_BASE_URL_DEV=
-QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV=
-QA_TEXT_THREAD_ID_DEV=
-QA_TEXT_ASSISTANT_BASE_URL_STAGING=
-QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING=
-QA_TEXT_THREAD_ID_STAGING=
 MCP_TRANSPORT=stdio
 MCP_HOST=127.0.0.1
 MCP_PORT=3009
@@ -90,9 +84,10 @@ Each backend evidence token must match that environment's
 Codex-facing `MCP_TOKEN`. Empty settings leave the corresponding source
 unavailable and `qa_data_capabilities_get` reports this without exposing values.
 
-The backend service token grants GET access only to trace current-state,
-trace metadata, bounded call-log excerpts, and the six Text Sessions read
-routes. It does not grant general admin access. Configure it as the
+The backend service token grants GET access to trace current-state, trace metadata,
+bounded call-log excerpts, and the Text Sessions read routes. DEV also uses the
+same token for QA-account text evidence and turn creation under `/v1/qa/text`.
+The token is limited to these routes. Configure it as the
 `QA_EVIDENCE_TOKEN` GitHub environment secret for both backend deployments,
 and configure the matching `EVIDENCE_*_BACKEND_TOKEN` only for the corresponding
 backend evidence source explicitly being enabled. Database evidence and backend
@@ -547,73 +542,47 @@ codex mcp add superagent_qa \
 
 ## Interactive text conversations
 
-Both start tools accept optional `environment: "DEV" | "STAGING"`, defaulting to
-`"DEV"`. **STAGING carries production data.** A run/call stays bound to its selected
-environment and settings for its entire lifetime; subsequent tools use its handle
-and take no environment parameter. Missing settings immediately block the run/call
-with a reason naming the missing suffixed variables. There is no cross-environment
-fallback.
+Text QA runs in DEV and uses the existing `EVIDENCE_DEV_BACKEND_URL` and
+`EVIDENCE_DEV_BACKEND_TOKEN`. Spring resolves the dedicated QA account's
+assistant thread. `qa_data_capabilities_get` reports whether the MCP has the
+DEV configuration, and `text_conversation_start` checks the backend binding.
+The direct Django URL, bearer token, and configured text thread ID are no longer
+needed by this MCP.
 
-| Purpose | DEV variable | STAGING variable |
+Spring creates and stores each WhatsApp-channel turn and its messages. QA turns
+suppress the WhatsApp reply. Agent tool actions may still create records or
+dispatch review, signature, and property-brief deliveries. Spring's stored
+conversation history carries between local QA runs.
+
+- `text_conversation_start({scenario, environment?})` returns `{runId, conversationId, environment, state, blockedReason?}`. The environment defaults to `DEV`.
+- `text_conversation_send({runId, message})` accepts a nonblank message up to 8,000 characters. It submits one turn and polls for up to 450 seconds, subject to client cancellation. It returns the run identity plus `reply`, `turnStatus`, `clientMessageId`, and, when available, `turnId`, `userMessageId`, `assistantMessageId`, `toolCardIds`, and `lastEventSeq`. Message IDs are decimal strings. Await each send before sending again or ending.
+- `text_conversation_transcript({runId})` returns the identity and ordered local `transcript: [{role, text, at}]`.
+- `text_conversation_end({runId})` releases the local run and returns `{runId, environment, state, transcript, logs, blockedReason?}`. Repeating end returns the same result.
+
+On timeout, cancellation, or failure, send reports `reply: null` and a blocker.
+A turn accepted by Spring can still finish after the MCP stops waiting. Use
+its `turnId` for evidence. The MCP does not resubmit. One local run can own a
+thread in a server process. Closing the MCP session stops local waits and evicts
+its runs. Existing Spring messages remain available via Text Sessions.
+
+### QA account evidence
+
+Each tool requires `environment: "DEV"`. An optional `threadId` verifies the
+expected account thread. Responses are capped at 64 KiB. Pass any returned
+`nextCursor` unchanged to read the next page.
+
+| Tool | Other inputs | Evidence |
 | --- | --- | --- |
-| Django service root | `QA_TEXT_ASSISTANT_BASE_URL_DEV` | `QA_TEXT_ASSISTANT_BASE_URL_STAGING` |
-| Django service bearer token | `QA_TEXT_ASSISTANT_BEARER_TOKEN_DEV` | `QA_TEXT_ASSISTANT_BEARER_TOKEN_STAGING` |
-| Spring QA thread UUID | `QA_TEXT_THREAD_ID_DEV` | `QA_TEXT_THREAD_ID_STAGING` |
-| Spring API base | `QA_VOICE_BACKEND_URL_DEV` | `QA_VOICE_BACKEND_URL_STAGING` |
-| Spring API key | `QA_VOICE_API_KEY_DEV` | `QA_VOICE_API_KEY_STAGING` |
-| Voice caller user ID | `QA_VOICE_USER_ID_DEV` | `QA_VOICE_USER_ID_STAGING` |
-
-Use the suffixed variable for each thread ID. For the Django URL and token and
-the voice settings, the original unsuffixed variables remain **DEV-only fallbacks**
-when the DEV setting is absent or blank. `QA_VOICE_TIME_ZONE` is optional and shared
-between environments.
-
-The text base URL is the Django service root (not the QA runner or Spring backend),
-and the bearer token is its `DJANGO_SERVICE_TOKEN`. These settings are independent
-of the existing MCP and evidence tokens. `qa_data_capabilities_get` reports `text`
-availability when the Django URL, bearer token and a syntactically valid thread UUID
-are configured. It also reports `voice` availability per environment. Connectivity,
-credentials and thread ownership require separate verification.
-
-- `text_conversation_start({scenario, environment?})` returns `{runId, conversationId, environment, state, blockedReason?}`.
-- `text_conversation_send({runId, message})` adds the user message and reply, returning the same identity plus `reply` (null when blocked). Await each turn.
-- `text_conversation_transcript({runId})` returns the identity plus `transcript: [{role, text, at}]`.
-- `text_conversation_end({runId})` releases the local run and returns `{runId, environment, state, transcript, logs, blockedReason?}`. Repeating end returns the original result.
-
-`conversationId` is the UUID of an existing Spring assistant thread owned by the
-QA user. Spring uses it to resolve the owner for document tools. Missing or invalid
-`QA_TEXT_THREAD_ID_DEV` or `QA_TEXT_THREAD_ID_STAGING` blocks start. Only one open run
-may use a thread in this server process, across MCP sessions. A blocked second start
-names the owning run. End and MCP session closure release runs locally and preserve
-Django's server-side conversation state.
-
-The adapter sends the run's local history through bearer-authenticated
-`POST /internal/text-assistant/v2/respond/`. Each send uses a fresh turn UUID and
-the WhatsApp channel. The probe covers Django AI and tool behavior. Spring queueing,
-workspace cards and WhatsApp transport or delivery require separate tests.
-Local runs and their captured transcripts live only in server-process memory.
-Session closure waits for pending operations, marks unfinished runs blocked with
-`session closed before end`, and evicts that session's runs; restarting the MCP
-loses their handles. No custom time limit is imposed. Missing/invalid configuration,
-transport errors, invalid responses, unsuccessful HTTP responses and interrupted
-turns return `blocked` with a short `blockedReason`. The reason includes a Django
-error code when available. Interrupted turns preserve the input and log completed
-tools when available. End returns `ended`, or `blocked` when a prior failure occurred.
-Repeated end returns the same result.
-
-End results contain the captured transcript once and the latest 20 log entries.
-Each log has `source`, `level`, `message`, and `at`; messages are single lines capped
-at 500 characters, including an `…[truncated N chars]` marker when needed. Django
-trace events contribute one summary with kind/name, timestamp, and available HTTP
-status, endpoint/path, tool name, error/message, and result/body summary. Raw prompts
-and tool definitions are excluded. The same log limits apply to voice and to any send or
-transcript response that includes logs. Transcript turns remain intact.
+| `qa_text_profile_get` | None | The QA account's BBA profile fields. |
+| `qa_text_bba_contacts_search` | `query` | Up to 10 BBA contact matches by name. |
+| `qa_text_active_document_get` | `cursor?` | Active BBA document status, revision, and saved fields. |
+| `qa_text_turn_actions_list` | `turnId`, `cursor?` | Recorded tool actions and outcomes for a QA turn. |
 
 ## Ordinary voice calls (legacy → v2)
 
 Configure the per-environment `QA_VOICE_BACKEND_URL_DEV` / `_STAGING` (Spring API
 base, including `/api` when applicable), `QA_VOICE_API_KEY_DEV` / `_STAGING`, and
-`QA_VOICE_USER_ID_DEV` / `_STAGING` variables listed above in the MCP process environment.
+`QA_VOICE_USER_ID_DEV` / `_STAGING` variables in the MCP process environment.
 `QA_VOICE_TIME_ZONE` is optional and defaults to the local IANA timezone.
 The API key authenticates to Spring; the configured user ID supplies caller identity.
 No Clerk token or LiveKit administrative credentials are needed.

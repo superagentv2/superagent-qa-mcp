@@ -2,24 +2,19 @@ import "dotenv/config";
 import type { VoiceConfig } from "./voice/types.js";
 
 export type Environment = "DEV" | "STAGING";
-export type TextAssistantConfig = {
-  textAssistantBaseUrl: string;
-  textAssistantBearerToken: string;
-  textThreadId: string;
-};
+export type EvidenceBackendConfig = { backendUrl?: string; backendToken?: string };
+
+export function loadEvidenceBackendConfig(environment: Environment): EvidenceBackendConfig {
+  return {
+    backendUrl: process.env[`EVIDENCE_${environment}_BACKEND_URL`]?.trim(),
+    backendToken: process.env[`EVIDENCE_${environment}_BACKEND_TOKEN`]?.trim(),
+  };
+}
 
 /** Legacy variables are DEV-only fallbacks; STAGING always requires its own settings. */
 function environmentSetting(name: string, environment: Environment): string {
   return process.env[`${name}_${environment}`]?.trim()
     || (environment === "DEV" ? process.env[name]?.trim() : "") || "";
-}
-
-export function loadTextConfig(environment: Environment = "DEV"): TextAssistantConfig {
-  return {
-    textAssistantBaseUrl: environmentSetting("QA_TEXT_ASSISTANT_BASE_URL", environment),
-    textAssistantBearerToken: environmentSetting("QA_TEXT_ASSISTANT_BEARER_TOKEN", environment),
-    textThreadId: process.env[`QA_TEXT_THREAD_ID_${environment}`]?.trim() ?? "",
-  };
 }
 
 export function loadVoiceConfig(environment: Environment = "DEV"): VoiceConfig {
@@ -31,7 +26,7 @@ export function loadVoiceConfig(environment: Environment = "DEV"): VoiceConfig {
   };
 }
 
-export type QaMcpConfig = {
+export type QaMcpConfig = EvidenceBackendConfig & {
   qaRunnerUrl: string;
   mcpToken: string;
   transport: "stdio" | "http";
@@ -39,10 +34,6 @@ export type QaMcpConfig = {
   httpPort: number;
   allowedHosts: string[];
   qaRunnerToken: string;
-  textAssistantBaseUrl: string;
-  textAssistantBearerToken: string;
-  textThreadId: string;
-  textEnvironments?: Partial<Record<Environment, TextAssistantConfig>>;
 };
 
 function parseTransport(value: string | undefined): "stdio" | "http" {
@@ -70,7 +61,6 @@ export function loadConfig(): QaMcpConfig {
     httpPort: parsePort(process.env.MCP_PORT),
     allowedHosts: parseList(process.env.MCP_ALLOWED_HOSTS),
     qaRunnerToken: process.env.QA_RUNNER_TOKEN?.trim() ?? "",
-    ...loadTextConfig(),
-    textEnvironments: { DEV: loadTextConfig("DEV"), STAGING: loadTextConfig("STAGING") },
+    ...loadEvidenceBackendConfig("DEV"),
   };
 }

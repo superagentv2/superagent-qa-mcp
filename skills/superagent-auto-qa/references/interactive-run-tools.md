@@ -5,52 +5,44 @@ choose the environment before starting and keep the returned run/call ID.
 
 ## Environment and lifecycle
 
-Both start tools accept `environment: "DEV" | "STAGING"`, defaulting to `DEV`.
-STAGING means **production data**. Select it only for a user-authorized production
-scenario. Its text and voice settings are independent of DEV and may be
-unconfigured: report the resulting `blockedReason`, never silently retry in DEV.
-The environment is bound at start; subsequent tools take the ID, not an
-environment argument.
+Text starts accept optional `environment: "DEV"`. Voice starts accept
+`environment: "DEV" | "STAGING"` and default to DEV. STAGING means **production
+data**. Select it only for a user-authorized voice scenario. The environment
+is bound at start and lifecycle follow-up tools take the run or call ID.
 
-In practice, text is DEV-only (STAGING is intentionally unconfigured and returns `blocked`); voice supports DEV and STAGING (production).
+End each run or call with `text_conversation_end` or `voice_call_hang_up`,
+including blocked starts that returned an ID. Inspect `state` and
+`blockedReason` on the result. Text end releases the local run. Voice hang-up
+disconnects the call.
 
-End every started run or call with `text_conversation_end` or
-`voice_call_hang_up`, including blocked results with an ID. Successful completion
-returns `state: "ended"`; prior service failures or voice disconnect failures
-return `state: "blocked"` with a short `blockedReason`. Inspect that state rather
-than assuming a successful MCP request means the interaction succeeded. Text end
-releases the local run; voice hang-up disconnects the call. These tools return
-interaction state and content without assessing it.
+## Text: Spring-owned QA turns
 
-## Text: Django internal API only
-
-These tools send the run's local message history to Django's
-`/internal/text-assistant/v2/respond/` API with a fresh turn UUID and the WhatsApp
-channel. They exercise Django AI and tool behavior. Spring queueing, workspace
-cards and WhatsApp transport or delivery require separate tests. An interrupted
-turn returns `blocked` with no assistant reply and preserves the input. Await
-each send before another send or end.
-
-`conversationId` is the UUID of an existing Spring assistant thread owned by
-the QA user. Set `QA_TEXT_THREAD_ID_DEV` or `QA_TEXT_THREAD_ID_STAGING` for the
-target environment. Missing or invalid UUID configuration blocks start. Only
-one open run per thread is allowed in this server process, across MCP sessions.
-A blocked second start names the open run ID. End releases that run and its
-thread reservation locally. Django's conversation state persists across runs.
+Spring resolves the DEV QA account's thread and creates each turn with channel
+`whatsapp`. It persists the user input, assistant reply, and available tool
+evidence. QA turns suppress the WhatsApp reply. Agent tool actions still use
+their ordinary behavior, including review, signature, and property-brief
+dispatch when requested and authorized by the product.
 
 | Tool | Parameters | Return payload |
 | --- | --- | --- |
-| `text_conversation_start` | Required nonblank `scenario`; optional `environment` (default `DEV`). | Identity: `runId`, `environment`, `conversationId`, `state` (`active`, `blocked`, or `ended`), optional `blockedReason`. |
-| `text_conversation_send` | Required UUID `runId`, nonblank `message`. | Identity plus `reply` (assistant text, or `null` when blocked). |
-| `text_conversation_transcript` | Required UUID `runId`. | Identity plus ordered `transcript`, including active or ended conversations. |
-| `text_conversation_end` | Required UUID `runId` only. | `runId`, `environment`, `state`, `transcript`, `logs`, optional `blockedReason`. Repeated end returns the original result. |
+| `text_conversation_start` | Nonblank `scenario`, optional `environment: "DEV"`. | Run identity with `runId`, `conversationId`, `environment`, `state`, and optional `blockedReason`. |
+| `text_conversation_send` | UUID `runId`, nonblank `message` up to 8,000 characters. | Identity, `reply`, `turnStatus`, `clientMessageId`, and available `turnId`, `userMessageId`, `assistantMessageId`, `toolCardIds`, `lastEventSeq`. Message IDs are decimal strings. |
+| `text_conversation_transcript` | UUID `runId`. | Identity and ordered local transcript. |
+| `text_conversation_end` | UUID `runId`. | `runId`, `environment`, `state`, `transcript`, `logs`, and optional `blockedReason`. Repeated end returns the same result. |
 
-Transcript turns contain `role` (`user` or `assistant`), `text`, and `at`.
-End preserves prior blockers and returns the captured transcript, which remains
-readable until session cleanup. Closing the MCP session marks unfinished runs
-blocked with `session closed before end`, waits for pending operations, releases
-thread reservations, and evicts that session's local runs without sending HTTP
-requests. Run IDs and the local transcript are also lost on server restart.
+Send enqueues once and polls for up to 450 seconds, honoring cancellation.
+Await each send before another send or end. A failed, interrupted, timed-out
+or canceled wait returns `reply: null` and preserves available evidence IDs.
+The MCP does not resubmit an accepted turn. Use `qa_text_turn_actions_list`
+with its `turnId` to inspect the recorded outcome.
+
+One open local run may use a thread in a server process. The local transcript
+contains this run's attempts and completed replies. Closing the MCP session
+cancels local waits and evicts its run handles. Spring's queue, stored history
+and archived evidence survive local closure.
+
+The four DEV QA-account read tools are listed in
+[`evidence-tools.md`](evidence-tools.md#dev-qa-text-account-evidence).
 
 ## Voice: ordinary call with possible legacy-to-v2 handoff
 
@@ -87,11 +79,9 @@ blocked. Blocked voice results set the MCP error flag.
 
 Both channels retain the latest 20 log entries. Entries contain `source`, `level`,
 `message`, and `at`. Messages are single lines capped at 500 characters, including
-an `…[truncated N chars]` marker when needed. Django trace events contribute at most
-one summary with kind/name, timestamp, and available HTTP status, endpoint/path,
-tool name, error/message, and result/body summary. Raw prompts and tool definitions
-are excluded. These limits also apply to send/transcript responses containing logs.
-Transcript turns are retained intact, so conversation length can still grow the result.
+an `…[truncated N chars]` marker when needed. Text logs record Spring turn
+acceptance and outcome. Use the turn evidence tools for persisted tool cards
+and traces. Transcript turns are retained intact.
 
 ## Source contract
 
