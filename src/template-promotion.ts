@@ -1,9 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { result } from "./evidence.js";
 import { databasePoolConfig } from "./database-connection.js";
+import { canonicalArrayHash, hashCanonicalJson as hash } from "./canonical-json.js";
+import { logEvent, redactErrorMessage } from "./logger.js";
 
 type Environment = "DEV" | "STAGING";
 type TemplateKey = {
@@ -35,16 +37,6 @@ const MAX_TEMPLATES = 50;
 
 class PromotionError extends Error {}
 function reject(message: string): never { throw new PromotionError(message); }
-function canonical(value: any): any {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (value && typeof value === "object" && !(value instanceof Date)) {
-    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])]));
-  }
-  return value;
-}
-function hash(value: unknown): string {
-  return createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex");
-}
 function keyId(key: TemplateKey): string {
   return [key.jurisdiction_code, key.product_family, key.template_type, key.slug ?? ""].join("/");
 }
@@ -74,18 +66,39 @@ export function statusPair(rows: any[], label: string): Record<"PUBLISHED" | "DR
       draft.some((row) => row.version_number > next)) reject(error);
   return { PUBLISHED: published[0], DRAFT: currentDraft[0] };
 }
-async function loadTemplate(db: PoolClient, key: TemplateKey, lock = false): Promise<Template | null> {
+async function templateIdentity(db: PoolClient, key: TemplateKey, lock = false) {
   const matches = await db.query(`SELECT id, title, jurisdiction_code, product_family, template_type, slug
     FROM contract_template WHERE jurisdiction_code = $1 AND product_family = $2
     AND template_type = $3 AND slug IS NOT DISTINCT FROM $4 AND is_active = true ${lock ? "FOR UPDATE" : ""}`,
     [key.jurisdiction_code, key.product_family, key.template_type, key.slug]);
   if (matches.rows.length > 1) reject(`Ambiguous template ${keyId(key)}`);
   const row = matches.rows[0];
-  if (!row) return null;
+  return row ? { id: row.id as string, title: row.title as string | null,
+    key: { jurisdiction_code: row.jurisdiction_code, product_family: row.product_family,
+      template_type: row.template_type, slug: row.slug } as TemplateKey } : null;
+}
+
+type TemplateReferences = { key: TemplateKey; versions: Record<"PUBLISHED" | "DRAFT", Pick<Version, "pdfme_layout">> };
+
+async function loadTemplateReferences(db: PoolClient, key: TemplateKey): Promise<TemplateReferences | null> {
+  const identity = await templateIdentity(db, key);
+  if (!identity) return null;
+  // Reference discovery only needs schema fields. Do not transfer base PDFs or prompts.
+  const versions = await db.query(`SELECT version_number, status,
+    jsonb_build_object('schemas', pdfme_layout->'schemas') AS pdfme_layout
+    FROM contract_template_version
+    WHERE template_id = $1 AND is_active = true AND status IN ('PUBLISHED','DRAFT')
+    ORDER BY version_number DESC`, [identity.id]);
+  return { key: identity.key, versions: statusPair(versions.rows, keyId(key)) };
+}
+
+async function loadTemplate(db: PoolClient, key: TemplateKey, lock = false): Promise<Template | null> {
+  const identity = await templateIdentity(db, key, lock);
+  if (!identity) return null;
   const versions = await db.query(`SELECT id, version_number, status, pdfme_layout,
     template_prompt, extraction_prompt, voice_agent_prompt FROM contract_template_version
     WHERE template_id = $1 AND is_active = true AND status IN ('PUBLISHED','DRAFT')
-    ORDER BY version_number DESC ${lock ? "FOR UPDATE" : ""}`, [row.id]);
+    ORDER BY version_number DESC ${lock ? "FOR UPDATE" : ""}`, [identity.id]);
   const pair = statusPair(versions.rows, keyId(key));
   const mapVersion = async (value: any): Promise<Version> => {
     const mappings = await db.query(`SELECT document_type, document_field_id, source_type, source_field_key
@@ -93,13 +106,10 @@ async function loadTemplate(db: PoolClient, key: TemplateKey, lock = false): Pro
       ORDER BY document_type, document_field_id, source_type, source_field_key`, [value.id]);
     return { ...value, mappings: mappings.rows } as Version;
   };
-  return { id: row.id, title: row.title,
-    key: { jurisdiction_code: row.jurisdiction_code, product_family: row.product_family,
-      template_type: row.template_type, slug: row.slug },
-    versions: { PUBLISHED: await mapVersion(pair.PUBLISHED), DRAFT: await mapVersion(pair.DRAFT) } };
+  return { ...identity, versions: { PUBLISHED: await mapVersion(pair.PUBLISHED), DRAFT: await mapVersion(pair.DRAFT) } };
 }
 
-export function referencedTemplateKeys(template: Template): TemplateKey[] {
+export function referencedTemplateKeys(template: TemplateReferences): TemplateKey[] {
   const references = new Map<string, TemplateKey>();
   const add = (template_type: string, slug: string) => {
     if (!slug || (template_type === template.key.template_type && slug === template.key.slug)) return;
@@ -128,8 +138,9 @@ export function referencedTemplateKeys(template: Template): TemplateKey[] {
   return [...references.values()].sort((left, right) => keyId(left).localeCompare(keyId(right)));
 }
 
-async function loadSourceBundle(db: PoolClient, root: TemplateKey): Promise<Bundle> {
-  const ordered: Template[] = [];
+async function visitSourceTemplates<T extends TemplateReferences>(
+  root: TemplateKey, load: (key: TemplateKey) => Promise<T | null>, append: (template: T) => void | Promise<void>,
+) {
   const done = new Set<string>();
   const visiting = new Set<string>();
   async function visit(key: TemplateKey) {
@@ -138,15 +149,20 @@ async function loadSourceBundle(db: PoolClient, root: TemplateKey): Promise<Bund
     if (visiting.has(id)) reject(`Cyclic template reference at ${id}`);
     if (done.size + visiting.size >= MAX_TEMPLATES) reject("Promotion exceeds 50 linked templates");
     visiting.add(id);
-    const template = await loadTemplate(db, key);
+    const template = await load(key);
     if (!template) reject(`Source template missing: ${id}`);
     for (const dependency of referencedTemplateKeys(template)) await visit(dependency);
     visiting.delete(id);
     done.add(id);
-    ordered.push(template);
+    await append(template);
   }
   await visit(root);
-  return { templates: ordered };
+}
+
+async function loadSourceBundle(db: PoolClient, root: TemplateKey): Promise<Bundle> {
+  const templates: Template[] = [];
+  await visitSourceTemplates(root, (key) => loadTemplate(db, key), (template) => { templates.push(template); });
+  return { templates };
 }
 
 async function transaction<T>(environment: Environment, write: boolean,
@@ -182,21 +198,21 @@ async function transaction<T>(environment: Environment, write: boolean,
   }
 }
 
+async function loadTargetTemplate(db: PoolClient, key: TemplateKey, lock = false): Promise<Template | null> {
+  const current = await loadTemplate(db, key, lock);
+  if (!current) {
+    const jurisdiction = await db.query(`SELECT id FROM jurisdiction WHERE code = $1`, [key.jurisdiction_code]);
+    if (jurisdiction.rows.length !== 1) reject(`Target jurisdiction missing: ${key.jurisdiction_code}`);
+  }
+  return current;
+}
+
 async function targetBundle(db: PoolClient, source: Bundle, lock = false) {
   const templates: Array<Template | null> = [];
-  for (const template of source.templates) {
-    const current = await loadTemplate(db, template.key, lock);
-    if (!current) {
-      const jurisdiction = await db.query(`SELECT id FROM jurisdiction WHERE code = $1`,
-        [template.key.jurisdiction_code]);
-      if (jurisdiction.rows.length !== 1) {
-        reject(`Target jurisdiction missing: ${template.key.jurisdiction_code}`);
-      }
-    }
-    templates.push(current);
-  }
+  for (const template of source.templates) templates.push(await loadTargetTemplate(db, template.key, lock));
   return { templates };
 }
+
 function fieldMap(version: Version): Map<string, string> {
   const map = new Map<string, string>();
   const layout: any = version.pdfme_layout;
@@ -207,38 +223,86 @@ function fieldMap(version: Version): Map<string, string> {
   }
   return map;
 }
-function changes(source: Bundle, target: { templates: Array<Template | null> }) {
-  return source.templates.map((item, index) => {
-    const previous = target.templates[index];
-    const before = previous ? fieldMap(previous.versions.PUBLISHED) : new Map<string, string>();
-    const after = fieldMap(item.versions.PUBLISHED);
+function summarizeVersion(version: Version) {
+  return {
+    number: version.version_number,
+    contentHash: hash(content(version)),
+    layoutHash: hash(version.pdfme_layout),
+    mappingsHash: hash(version.mappings),
+    mappingsCount: version.mappings.length,
+    templatePrompt: version.template_prompt,
+    extractionPrompt: version.extraction_prompt,
+    voiceAgentPrompt: version.voice_agent_prompt,
+  };
+}
+
+function summarizeTemplate(template: Template) {
+  return {
+    key: template.key,
+    title: template.title,
+    published: summarizeVersion(template.versions.PUBLISHED),
+    draft: summarizeVersion(template.versions.DRAFT),
+    publishedFields: fieldMap(template.versions.PUBLISHED),
+    configurationHash: hash(configuration(template)),
+  };
+}
+
+type TemplateSummary = ReturnType<typeof summarizeTemplate>;
+
+async function summarizeSource(db: PoolClient, root: TemplateKey) {
+  const templates: TemplateSummary[] = [];
+  const digest = canonicalArrayHash();
+  await visitSourceTemplates(root, (key) => loadTemplateReferences(db, key), async ({ key }) => {
+    const template = await loadTemplate(db, key);
+    if (!template) reject(`Source template missing: ${keyId(key)}`);
+    // Postorder is part of the existing bundle hash. Keep only the summary after hashing each template.
+    digest.append(template);
+    templates.push(summarizeTemplate(template));
+  });
+  return { templates, hash: digest.digest() };
+}
+
+async function summarizeTarget(db: PoolClient, source: TemplateSummary[]) {
+  const templates: Array<TemplateSummary | null> = [];
+  const digest = canonicalArrayHash();
+  for (const item of source) {
+    const template = await loadTargetTemplate(db, item.key);
+    digest.append(template);
+    templates.push(template ? summarizeTemplate(template) : null);
+  }
+  return { templates, hash: digest.digest() };
+}
+
+function versionSummary(item: TemplateSummary) {
+  return { published_version: item.published.number, draft_version: item.draft.number,
+    published_hash: item.published.contentHash, draft_hash: item.draft.contentHash };
+}
+
+function changes(source: TemplateSummary[], target: Array<TemplateSummary | null>) {
+  return source.map((item, index) => {
+    const previous = target[index];
+    const before = previous?.publishedFields ?? new Map<string, string>();
+    const after = item.publishedFields;
     return { template: item.key, action: previous ? "replace_current" : "create",
-      source: { published_version: item.versions.PUBLISHED.version_number,
-        draft_version: item.versions.DRAFT.version_number,
-        published_hash: hash(content(item.versions.PUBLISHED)),
-        draft_hash: hash(content(item.versions.DRAFT)) },
-      target: previous ? { published_version: previous.versions.PUBLISHED.version_number,
-        draft_version: previous.versions.DRAFT.version_number,
-        published_hash: hash(content(previous.versions.PUBLISHED)),
-        draft_hash: hash(content(previous.versions.DRAFT)) } : null,
+      source: versionSummary(item), target: previous ? versionSummary(previous) : null,
       published_fields: { source_count: after.size, target_count: before.size,
         added: [...after.keys()].filter((name) => !before.has(name)),
         removed: [...before.keys()].filter((name) => !after.has(name)),
         changed: [...after.keys()].filter((name) => before.has(name) && before.get(name) !== after.get(name)) },
-      source_prefill_mappings: item.versions.PUBLISHED.mappings.length,
-      target_prefill_mappings: previous?.versions.PUBLISHED.mappings.length ?? 0,
+      source_prefill_mappings: item.published.mappingsCount,
+      target_prefill_mappings: previous?.published.mappingsCount ?? 0,
       component_changes: previous ? {
         title: item.title !== previous.title,
-        published_layout: hash(item.versions.PUBLISHED.pdfme_layout) !== hash(previous.versions.PUBLISHED.pdfme_layout),
-        draft_layout: hash(item.versions.DRAFT.pdfme_layout) !== hash(previous.versions.DRAFT.pdfme_layout),
-        published_template_prompt: item.versions.PUBLISHED.template_prompt !== previous.versions.PUBLISHED.template_prompt,
-        published_extraction_prompt: item.versions.PUBLISHED.extraction_prompt !== previous.versions.PUBLISHED.extraction_prompt,
-        published_voice_agent_prompt: item.versions.PUBLISHED.voice_agent_prompt !== previous.versions.PUBLISHED.voice_agent_prompt,
-        draft_template_prompt: item.versions.DRAFT.template_prompt !== previous.versions.DRAFT.template_prompt,
-        draft_extraction_prompt: item.versions.DRAFT.extraction_prompt !== previous.versions.DRAFT.extraction_prompt,
-        draft_voice_agent_prompt: item.versions.DRAFT.voice_agent_prompt !== previous.versions.DRAFT.voice_agent_prompt,
-        published_prefill_mappings: hash(item.versions.PUBLISHED.mappings) !== hash(previous.versions.PUBLISHED.mappings),
-        draft_prefill_mappings: hash(item.versions.DRAFT.mappings) !== hash(previous.versions.DRAFT.mappings),
+        published_layout: item.published.layoutHash !== previous.published.layoutHash,
+        draft_layout: item.draft.layoutHash !== previous.draft.layoutHash,
+        published_template_prompt: item.published.templatePrompt !== previous.published.templatePrompt,
+        published_extraction_prompt: item.published.extractionPrompt !== previous.published.extractionPrompt,
+        published_voice_agent_prompt: item.published.voiceAgentPrompt !== previous.published.voiceAgentPrompt,
+        draft_template_prompt: item.draft.templatePrompt !== previous.draft.templatePrompt,
+        draft_extraction_prompt: item.draft.extractionPrompt !== previous.draft.extractionPrompt,
+        draft_voice_agent_prompt: item.draft.voiceAgentPrompt !== previous.draft.voiceAgentPrompt,
+        published_prefill_mappings: item.published.mappingsHash !== previous.published.mappingsHash,
+        draft_prefill_mappings: item.draft.mappingsHash !== previous.draft.mappingsHash,
       } : null,
       target_title: previous?.title ?? null, source_title: item.title };
   });
@@ -319,12 +383,25 @@ async function refreshCache(environment: Environment) {
   if (!response.ok) throw new Error("Cache refresh failed");
   return response.json();
 }
-function toolError(error: unknown) {
+function errorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object" || !("code" in error)) return undefined;
+  return typeof error.code === "string" && /^[A-Z0-9_]{1,64}$/.test(error.code) ? error.code : undefined;
+}
+
+function toolError(tool: string, stage: string, error: unknown) {
+  logEvent("template_promotion_error", {
+    tool, stage, error_class: error instanceof Error ? error.name : typeof error,
+    code: errorCode(error) ?? (error instanceof Error ? errorCode(error.cause) : undefined),
+    message: redactErrorMessage(error),
+  });
   const message = error instanceof PromotionError ? error.message : "Template promotion failed; inspect server logs";
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
-async function toolSafe(fn: () => Promise<unknown>) {
-  try { return result(await fn()); } catch (error) { return toolError(error); }
+
+async function toolSafe(tool: string, fn: (setStage: (stage: string) => void) => Promise<unknown>) {
+  let stage = "validation";
+  try { return result(await fn((current) => { stage = current; })); }
+  catch (error) { return toolError(tool, stage, error); }
 }
 function getPlan(id: string): Plan {
   const plan = plans.get(id);
@@ -346,23 +423,26 @@ export function registerTemplatePromotionTools(server: McpServer) {
     { source_environment: envSchema, target_environment: envSchema,
       jurisdiction_code: z.string().regex(/^[A-Z0-9]{2,16}$/), product_family: familySchema,
       template_type: typeSchema, slug: z.string().min(1).max(128).regex(/^[a-z0-9-]+$/).nullable() },
-    async (a) => toolSafe(async () => {
+    async (a) => toolSafe("qa_template_promotion_preview", async (stage) => {
       if (a.source_environment === a.target_environment) reject("Source and target must differ");
       const key: TemplateKey = { jurisdiction_code: a.jurisdiction_code,
         product_family: a.product_family, template_type: a.template_type, slug: a.slug };
-      const source = await transaction(a.source_environment, false, (db) => loadSourceBundle(db, key));
-      const target = await transaction(a.target_environment, false, (db) => targetBundle(db, source));
+      stage("source_read");
+      const source = await transaction(a.source_environment, false, (db) => summarizeSource(db, key));
+      stage("target_read");
+      const target = await transaction(a.target_environment, false, (db) => summarizeTarget(db, source.templates));
+      stage("compare");
       const planId = randomUUID();
       trimPlans();
       plans.set(planId, { source: a.source_environment, target: a.target_environment,
-        sourceHash: bundleHash(source), targetHash: bundleHash(target), key, createdAt: Date.now() });
+        sourceHash: source.hash, targetHash: target.hash, key, createdAt: Date.now() });
       return { plan_id: planId, expires_in_seconds: PLAN_TTL_MS / 1000,
         source_environment: a.source_environment, target_environment: a.target_environment,
-        production_target: a.target_environment === "STAGING", source_hash: bundleHash(source),
-        target_hash: bundleHash(target), changes: changes(source, target),
+        production_target: a.target_environment === "STAGING", source_hash: source.hash,
+        target_hash: target.hash, changes: changes(source.templates, target.templates),
         already_equal: source.templates.every((item, index) => {
           const current = target.templates[index];
-          return current && hash(configuration(item)) === hash(configuration(current));
+          return current && item.configurationHash === current.configurationHash;
         }),
         included: "Template identity/title, current published and draft layout, base PDF, prompts, fields, mappings, and linked child templates",
         excluded: "NewVoice prompt library, historical versions, documents, calls, user data",
@@ -375,7 +455,7 @@ export function registerTemplatePromotionTools(server: McpServer) {
     "Apply a fresh promotion preview atomically to the target; preserves historical versions and refreshes template caches",
     { plan_id: z.string().uuid(), expected_source_hash: z.string().length(64),
       expected_target_hash: z.string().length(64) },
-    async (a) => toolSafe(async () => {
+    async (a) => toolSafe("qa_template_promotion_apply", async (stage) => {
       const plan = getPlan(a.plan_id);
       if (a.expected_source_hash !== plan.sourceHash || a.expected_target_hash !== plan.targetHash) {
         reject("Promotion hashes do not match the preview");
@@ -395,8 +475,10 @@ export function registerTemplatePromotionTools(server: McpServer) {
           !process.env[`EVIDENCE_${plan.target}_BACKEND_URL`]) {
         reject(`${plan.target} promotion writer or cache refresh is not configured`);
       }
+      stage("source_read");
       const source = await transaction(plan.source, false, (db) => loadSourceBundle(db, plan.key));
       if (bundleHash(source) !== plan.sourceHash) reject("Source changed since preview; run preview again");
+      stage("target_apply");
       const applied = await transaction(plan.target, true, async (db) => {
         const before = await targetBundle(db, source, true);
         if (bundleHash(before) !== plan.targetHash) reject("Target changed since preview; run preview again");
@@ -425,6 +507,8 @@ export function registerTemplatePromotionTools(server: McpServer) {
   server.tool("qa_template_promotion_cache_refresh",
     "Retry target template cache refresh after a committed promotion",
     { environment: envSchema },
-    async (a) => toolSafe(async () => ({ environment: a.environment,
-      refreshed: true, cache: await refreshCache(a.environment) })));
+    async (a) => toolSafe("qa_template_promotion_cache_refresh", async (stage) => {
+      stage("cache_refresh");
+      return { environment: a.environment, refreshed: true, cache: await refreshCache(a.environment) };
+    }));
 }
