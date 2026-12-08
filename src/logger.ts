@@ -47,6 +47,17 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Remove connection material from an error before logging its diagnostic text. */
+export function redactErrorMessage(error: unknown): string {
+  return errorMessage(error)
+    .replace(/\b[a-z][a-z\d+.-]*:\/\/[^\s"'<>]+/gi, "[redacted URL]")
+    .replace(/\b(?:bearer|basic)\s+[^\s,"'<>]+/gi, "[redacted auth]")
+    .replace(/["']?\b(?:host(?:addr)?|port|user(?:name)?|dbname|database|dsn|sslrootcert|[\w-]*(?:password|token|secret|authorization|api[_-]?key|database[_-]?url)[\w-]*)["']?\s*[:=]\s*(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s,;]+)?/gi, "[redacted detail]")
+    .replace(/\b(?:password authentication failed for user|role|user)\s+["'][^"']+["']/gi, "database identity rejected")
+    .replace(/[\r\n]+/g, " ")
+    .slice(0, 500);
+}
+
 export function responseByteLength(payload: unknown): number {
   if (payload === undefined) return 0;
   if (typeof payload === "string") return Buffer.byteLength(payload);
