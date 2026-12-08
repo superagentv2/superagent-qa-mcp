@@ -86,7 +86,8 @@ unavailable and `qa_data_capabilities_get` reports this without exposing values.
 
 The backend service token grants GET access to trace current-state, trace metadata,
 bounded call-log excerpts, and the Text Sessions read routes. DEV also uses the
-same token for QA-account text evidence and turn creation under `/v1/qa/text`.
+same token for QA-account text evidence, turn creation, and conversation reset under
+`/v1/qa/text`, and account setup under `/v1/qa/account`.
 The token is limited to these routes. Configure it as the
 `QA_EVIDENCE_TOKEN` GitHub environment secret for both backend deployments,
 and configure the matching `EVIDENCE_*_BACKEND_TOKEN` only for the corresponding
@@ -577,6 +578,36 @@ expected account thread. Responses are capped at 64 KiB. Pass any returned
 | `qa_text_bba_contacts_search` | `query` | Up to 10 BBA contact matches by name. |
 | `qa_text_active_document_get` | `cursor?` | Active BBA document status, revision, and saved fields. |
 | `qa_text_turn_actions_list` | `turnId`, `cursor?` | Recorded tool actions and outcomes for a QA turn. |
+
+### DEV QA setup
+
+These tools use the existing DEV evidence connection. Spring selects the
+dedicated QA account. Setup tools take no environment, account, or thread
+selector. Profile and contact changes persist on the account and are visible
+to its text and voice workflows. Responses are capped at 64 KiB.
+
+| Tool | Inputs | Result |
+| --- | --- | --- |
+| `qa_profile_update` | `profile` | Patch allowlisted profile and BBA defaults and return the saved profile. Omitted fields stay as they were. Use `null` to clear a nullable field. |
+| `qa_contacts_list` | `cursor?`, `size?` (1–100, default 25) | List the account's contacts. Pass `nextCursor` unchanged for the next page. |
+| `qa_contact_create` | `contact` | Create and return one contact. |
+| `qa_contact_update` | `contactId`, `contact` | Update and return the contact identified by its UUID. |
+| `qa_contact_delete` | `contactId` | Soft-delete one contact and return its `deletedId`. |
+| `qa_text_conversation_reset` | None | Reset the account's text conversation and return the completed snapshot, including the thread UUID and decimal-string `reset_seq`. |
+
+A contact payload accepts the optional external device `id`, `name`,
+`metadata`, `phoneNumbers`, and `emails`. Use the Spring contact UUID for
+`contactId`. For BBA name matching, use `qa_text_bba_contacts_search`.
+
+Reset preserves the thread UUID and WhatsApp binding. It clears stored thread
+history, active document and property focus, pending assistant actions, and
+Django conversation context. Contracts, profile, and contacts are preserved.
+
+End any open local text run before resetting. Reset submits once and waits
+up to 90 seconds, subject to client cancellation. An accepted reset can still
+finish after the MCP stops waiting. A timeout or cancellation includes the
+`reset_seq` if Spring already acknowledged the request. Start a new local run
+after reset completes.
 
 ## Ordinary voice calls (legacy → v2)
 

@@ -88,3 +88,8 @@ Responses are capped at 64 KiB.
 Pass the returned `nextCursor` as `cursor` for another document or turn-actions
 page. Preserve omitted or truncated evidence indicators. Use the Text Sessions
 tools above for full message detail.
+
+To inspect the dedicated account's saved contacts before either a voice or
+text run, use `qa_contacts_list` without a thread or environment selector.
+Pass `nextCursor` as `cursor` for another page and check `truncated` and
+`omittedIds` on each response.
