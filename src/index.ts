@@ -15,6 +15,7 @@ import { QaRunnerClient } from "./qa-client.js";
 import { registerEvidenceTools } from "./evidence.js";
 import { registerTemplatePromotionTools } from "./template-promotion.js";
 import { registerTextTools, TextConversationRuns } from "./qa-run/text-tools.js";
+import { registerQaSetupTools } from "./qa-run/qa-setup-tools.js";
 import { registerVoiceTools } from "./voice/voice-tools.js";
 
 const config = loadConfig();
@@ -70,6 +71,7 @@ const originalTool = server.tool.bind(server) as (...args: any[]) => unknown;
 registerEvidenceTools(server);
 registerTemplatePromotionTools(server);
 registerTextTools(server, textRuns, sessionId);
+registerQaSetupTools(server, config);
 registerVoiceTools(server);
 
 const boolDefault = (value: boolean) => z.boolean().default(value);

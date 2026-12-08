@@ -210,7 +210,7 @@ test("registered close chains the previous hook and evicts its local session", a
   assert.equal((await tools.get("text_conversation_start")({ scenario: "Closed", environment: "DEV" })).isError, true);
 });
 
-test("stdio registers the eight text QA tools and returns a blocked start when evidence is unconfigured", async () => {
+test("stdio registers text and QA setup tools and returns a blocked start when evidence is unconfigured", async () => {
   const transport = new StdioClientTransport({ command: process.execPath, args: ["dist/index.js"],
     env: { ...process.env, MCP_TRANSPORT: "stdio", EVIDENCE_DEV_BACKEND_URL: "", EVIDENCE_DEV_BACKEND_TOKEN: "" } });
   const client = new Client({ name: "qa-test", version: "1.0.0" });
@@ -219,7 +219,8 @@ test("stdio registers the eight text QA tools and returns a blocked start when e
     const { tools } = await client.listTools();
     for (const name of ["text_conversation_start", "text_conversation_send", "text_conversation_transcript",
       "text_conversation_end", "qa_text_profile_get", "qa_text_bba_contacts_search",
-      "qa_text_active_document_get", "qa_text_turn_actions_list"]) {
+      "qa_text_active_document_get", "qa_text_turn_actions_list", "qa_profile_update", "qa_contacts_list",
+      "qa_contact_create", "qa_contact_update", "qa_contact_delete", "qa_text_conversation_reset"]) {
       assert.ok(tools.some(tool => tool.name === name), name);
     }
     const call = async (name, args) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);

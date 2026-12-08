@@ -3,9 +3,13 @@ import type { EvidenceBackendConfig } from "../config.js";
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
 
-export class TextBackendError extends Error {}
+export class TextBackendError extends Error {
+  constructor(message: string, readonly httpStatus?: number) {
+    super(message);
+  }
+}
 
-export function textBackendUrl(config: EvidenceBackendConfig): URL {
+export function textBackendUrl(config: EvidenceBackendConfig, scope: "text" | "account" = "text"): URL {
   if (!config.backendUrl || !config.backendToken) {
     throw new TextBackendError("DEV text client is not configured: set EVIDENCE_DEV_BACKEND_URL and EVIDENCE_DEV_BACKEND_TOKEN");
   }
@@ -15,11 +19,13 @@ export function textBackendUrl(config: EvidenceBackendConfig): URL {
     throw new TextBackendError("EVIDENCE_DEV_BACKEND_URL must be an HTTP(S) base URL without credentials, query, or fragment");
   }
   endpoint.pathname = `${endpoint.pathname.replace(/\/+$/, "")}/`;
-  return new URL("v1/qa/text/", endpoint);
+  return new URL(`v1/qa/${scope}/`, endpoint);
 }
 
 type RequestOptions = {
-  body?: { clientMessageId: string; message: string };
+  method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+  scope?: "text" | "account";
+  body?: Record<string, unknown>;
   query?: Record<string, string | undefined>;
   signal?: AbortSignal;
 };
@@ -31,12 +37,11 @@ export class TextBackendClient {
     this.config = { ...config };
   }
 
-  async call(path: string, { body, query = {}, signal }: RequestOptions = {}): Promise<unknown> {
-    const url = new URL(path, textBackendUrl(this.config));
+  async call(path: string, { body, method = body ? "POST" : "GET", query = {}, scope, signal }: RequestOptions = {}): Promise<unknown> {
+    const url = new URL(path, textBackendUrl(this.config, scope));
     for (const [key, value] of Object.entries(query)) {
       if (value !== undefined) url.searchParams.set(key, value);
     }
-    const method = body ? "POST" : "GET";
     const requestTimeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout;
     const response = await this.request(url, {
@@ -51,7 +56,7 @@ export class TextBackendClient {
     });
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
-      throw new TextBackendError(`Spring ${method} returned HTTP ${response.status}`);
+      throw new TextBackendError(`Spring ${method} returned HTTP ${response.status}`, response.status);
     }
     return readJson(response);
   }

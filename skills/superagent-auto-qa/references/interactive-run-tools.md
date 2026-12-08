@@ -44,6 +44,25 @@ and archived evidence survive local closure.
 The four DEV QA-account read tools are listed in
 [`evidence-tools.md`](evidence-tools.md#dev-qa-text-account-evidence).
 
+## DEV QA account setup
+
+Use `qa_profile_update` with an explicit `profile` patch. Omitted values are
+preserved and `null` clears nullable values. Use `qa_text_profile_get` to read
+the saved profile. Account changes persist across text and voice workflows.
+
+Use `qa_contacts_list` for the account's paginated contacts. `qa_contact_create`
+takes one `contact` payload. `qa_contact_update` and `qa_contact_delete` take the
+Spring `contactId` UUID. Update also takes a `contact` payload. Delete soft-deletes
+that contact. Use `qa_text_bba_contacts_search` to verify BBA matching by name.
+
+After ending any open local text run, call `qa_text_conversation_reset` with no
+arguments to reset the dedicated DEV conversation. It submits one reset and waits
+up to 90 seconds, subject to cancellation. This clears the thread's stored
+history, focus, pending assistant actions, and Django context. The thread
+UUID, WhatsApp binding, contracts, profile, and contacts are preserved.
+On success, use the returned snapshot
+and decimal-string `reset_seq` as evidence before starting a new local run.
+
 ## Voice: ordinary call with possible legacy-to-v2 handoff
 
 A call starts as the configured user on the legacy worker and may hand off to v2
