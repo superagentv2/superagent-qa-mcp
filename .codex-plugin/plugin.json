@@ -1,7 +1,7 @@
 {
   "name": "superagent-qa",
-  "version": "0.2.4",
-  "description": "Codex plugin for SuperAgent automation QA, admin debug, and database inspection workflows.",
+  "version": "0.2.5",
+  "description": "Codex plugin for live SuperAgent text and voice QA, admin debug, and database inspection.",
   "author": {
     "name": "SuperAgent",
     "email": "engineering@superagent.estate",
@@ -16,14 +16,14 @@
   "interface": {
     "displayName": "SuperAgent QA",
     "shortDescription": "Manage SuperAgent QA, call debug, and database inspection through Codex.",
-    "longDescription": "SuperAgent QA gives Codex an MCP-backed control surface and operating guides for inspecting manifests, managing QA tests and run history, reading voice-call and WhatsApp Text Sessions debug traces, and safely inspecting SuperAgent database state.",
+    "longDescription": "SuperAgent QA gives Codex tools and guidance for live text and voice tests, voice-call and WhatsApp Text Sessions debug evidence, and direct database inspection.",
     "developerName": "SuperAgent",
     "category": "Developer Tools",
     "capabilities": ["Interactive", "Write"],
     "websiteURL": "https://superagent.estate",
     "defaultPrompt": [
-      "Inspect the SuperAgent QA catalog.",
-      "Generate a SuperAgent QA draft test.",
+      "Test SuperAgent text behavior on DEV.",
+      "Test a SuperAgent voice workflow on DEV.",
       "Inspect a SuperAgent room trace.",
       "Inspect a WhatsApp Text Sessions interaction link."
     ],

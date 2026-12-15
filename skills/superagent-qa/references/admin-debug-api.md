@@ -98,7 +98,7 @@ Purpose:
 Prefer:
 
 ```bash
-python3 skills/superagent-admin-db/scripts/call_debug_export.py \
+python3 skills/superagent-qa/scripts/call_debug_export.py \
   --env dev \
   --room-id room-... \
   --out /tmp/superagent-room-debug.json
@@ -107,7 +107,7 @@ python3 skills/superagent-admin-db/scripts/call_debug_export.py \
 Or pass a debug URL:
 
 ```bash
-python3 skills/superagent-admin-db/scripts/call_debug_export.py \
+python3 skills/superagent-qa/scripts/call_debug_export.py \
   --debug-url 'https://...room-...' \
   --env dev
 ```

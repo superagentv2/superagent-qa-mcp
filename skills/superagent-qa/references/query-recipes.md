@@ -3,7 +3,7 @@
 Run with:
 
 ```bash
-python3 skills/superagent-admin-db/scripts/db_query.py --env dev --sql '<SQL>'
+python3 skills/superagent-qa/scripts/db_query.py --env dev --sql '<SQL>'
 ```
 
 The script runs SQL as written with the configured role's full access, so writes
@@ -43,7 +43,7 @@ where livekit_room_id = 'room-...'
 limit 1;
 ```
 
-Use excerpts in chat. Avoid pasting full transcripts unless explicitly asked.
+Keep full private transcripts out of chat. Use brief excerpts when needed.
 
 ## Interleaved Debug Timeline Sources
 
@@ -78,6 +78,7 @@ order by count desc, event_type;
 ```sql
 select
   cd.id,
+  cd.contract_instance_id,
   cd.document_type,
   cd.status,
   cd.doc_variant,

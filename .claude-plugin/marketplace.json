@@ -6,6 +6,7 @@
   "plugins": [
     {
       "name": "superagent-qa",
+      "version": "0.2.5",
       "source": "./"
     }
   ]

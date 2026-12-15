@@ -77,10 +77,10 @@ limit; cancel or hang up to stop waiting. Finish the active call before starting
 
 | Tool | Parameters | Return payload |
 | --- | --- | --- |
-| `voice_call_start` | Optional string `scenario`; optional `environment` (default `DEV`). | On success: `callId`, `environment`, `roomName`, `greeting` (completed initial speech, or `null` if none completes within the 15-second window; later speech remains in the transcript). On failure: blocked call state with short logs. |
+| `voice_call_start` | Optional string `scenario`; optional `environment` (default `DEV`), or draft parameters below. | On success: `callId`, `environment`, `roomName`, `greeting` (completed initial speech, or `null` if none completes within the 15-second window; later speech remains in the transcript). On failure: blocked call state with short logs. |
 | `voice_call_send_text` | Required string `callId`, trimmed nonblank `text`. | Normally `callId`, `environment`, `roomName`, `reply`, assistant `turns`, and `handoffs`. Inactive or failed calls return their stored call state. |
 | `voice_call_transcript` | Required string `callId`. | `callId`, `environment`, `roomName`, `active`, `transcript`, `handoffs`, `logs`, optional `blockedReason`. |
-| `voice_call_hang_up` | Required string `callId` only. | `callId`, `environment`, `state`, `transcript`, `logs`, optional `blockedReason`. Repeated hang-up returns the original result. |
+| `voice_call_hang_up` | Required string `callId` only. | `callId`, `environment`, `state`, `transcript`, `logs`, optional `blockedReason` and API-only `cost`. Repeated hang-up returns the original result. |
 
 Voice turns contain `role`, `text`, `at`, and optional `agent` (`legacy`, `v2`,
 `unknown`), `agentIdentity`, and `attribution` (`ordinary-call-route`,
@@ -93,6 +93,41 @@ Hang-up disconnects the client and returns captured live turns without fetching 
 second Spring transcript snapshot. It does not require an assistant turn. Remote
 termination after assistant speech also ends normally; existing failures remain
 blocked. Blocked voice results set the MCP error flag.
+
+## Start on an existing draft
+
+Use `workflow` and `documentId` together to start at the draft and exercise a
+late step without replaying intake. Set up the draft using the free text tools
+or locate an existing one in the selected environment.
+
+| Flow | `workflow` | `documentId` |
+| --- | --- | --- |
+| Purchase | `purchase` | Purchase draft document UUID |
+| BBA | `bba` | BBA draft document ID |
+| TRA | `tra` | TRA draft document ID |
+| Lease counteroffer | `lease_counter_offer` | Lease counteroffer draft document ID |
+| Purchase counteroffer | `purchase_counter_offer` | Purchase counteroffer draft document UUID |
+| Plain Lease | `lease` | Lease API `leaseId` (the Lease ContractInstance UUID), which opens Filling |
+
+With a room ID, start with `qa_room_fields_get`. Match the draft by
+`document_type` and `status`, then check its `id` and `contract_instance_id`.
+For direct SQL, use the [linked-document query](query-recipes.md#linked-document-for-a-room)
+to get the same identifiers. If you already know the deal, filter
+`contract_document` by `contract_instance_id` and confirm the draft's type and
+status. For plain Lease, use the `contract_instance_id` as `documentId`. For
+the other workflows, use the draft document ID and include `dealId` if known.
+Pass `parentCounterId` only for a counteroffer draft with an existing parent.
+Check recorded dynamic variables or query the draft's parent relationship when
+that ID is needed.
+
+## Shared voice budget
+
+Call `voice_call_budget` before starting a call. It reports usage, the limit,
+the rolling window, and the next opening in UTC. The budget is global across
+users and environments and defaults to six starts per rolling 120 minutes.
+The server settings are `QA_VOICE_CALL_LIMIT` and
+`QA_VOICE_CALL_WINDOW_MINUTES`. If a start is refused, stop and report to the
+coordinator without retrying. Start fails open if the budget store is unavailable.
 
 ## Compact logs
 

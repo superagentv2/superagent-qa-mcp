@@ -1,4 +1,0 @@
-interface:
-  display_name: "SuperAgent Admin DB"
-  short_description: "Safe SuperAgent DB and admin-debug inspection"
-  default_prompt: "Use $superagent-admin-db to inspect SuperAgent voice-call or WhatsApp Text Sessions debug evidence safely with redacted output."

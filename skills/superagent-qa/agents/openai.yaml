@@ -1,0 +1,4 @@
+interface:
+  display_name: "SuperAgent QA"
+  short_description: "Live SuperAgent QA and database inspection"
+  default_prompt: "Use $superagent-qa for live SuperAgent text or voice QA, room or Text Sessions evidence, and database inspection."

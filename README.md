@@ -206,10 +206,10 @@ The server exposes the QA automation API as MCP tools:
   and Text Sessions inspection. Text Sessions uses one assistant thread UUID per
   user across channels. Message IDs and paging anchors beyond JavaScript's safe
   integer range are returned as exact decimal strings. Use a thread UUID in admin
-  debug links. See `skills/superagent-auto-qa/references/evidence-tools.md`.
+  debug links. See `skills/superagent-qa/references/evidence-tools.md`.
 - Explicit preview/apply template configuration promotion between DEV and
   STAGING, with a separate cache-refresh recovery tool. See
-  `skills/superagent-auto-qa/references/template-promotion.md`.
+  `skills/superagent-qa/references/template-promotion.md`.
 
 Test definitions separate immutable `uuid` from the editable `jira` display
 ID. Use the catalog's returned `id` for MCP `testId` arguments. Preserve UUIDs
@@ -278,16 +278,14 @@ This repo also contains a Codex plugin wrapper:
 ```text
 .codex-plugin/plugin.json
 .mcp.json
-skills/superagent-auto-qa/
+skills/superagent-qa/
 ```
 
 The plugin installs:
 
 - The hosted SuperAgent QA MCP config.
-- A concise `superagent-auto-qa` skill that explains the QA automation system
-  and tells Codex how to use the MCP safely.
-- A `superagent-admin-db` skill for SuperAgent database inspection and changes,
-  voice room debug links, and Text Sessions threads, channel bindings and message traces.
+- The `superagent-qa` skill for live text and voice QA, room and Text Sessions
+  evidence, and direct database inspection and changes.
 
 The plugin does not include secrets. Admin users provide only `MCP_TOKEN`.
 `QA_RUNNER_TOKEN` stays in the hosted MCP environment.
@@ -434,7 +432,7 @@ There are two update paths:
 - Hosted MCP server changes: deploy this repo. Users do not need to reinstall
   the plugin if `.mcp.json` and the skill text did not change.
 - Plugin package changes: update/reinstall the plugin so Codex refreshes the
-  bundled `.mcp.json`, plugin metadata, and `superagent-auto-qa` skill.
+  bundled `.mcp.json`, plugin metadata, and `superagent-qa` skill.
 
 After plugin files are changed and pushed, users should run:
 
@@ -460,7 +458,7 @@ Codex. No plugin reinstall is needed.
 
 ### Configure SuperAgent Admin DB Credentials
 
-The `superagent-admin-db` skill does not include credentials. QA users who need
+The `superagent-qa` skill does not include credentials. QA users who need
 database or admin-debug access should create a local env file:
 
 ```bash

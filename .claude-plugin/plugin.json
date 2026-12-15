@@ -1,7 +1,7 @@
 {
   "name": "superagent-qa",
-  "version": "0.2.4",
-  "description": "Claude Code plugin for SuperAgent automation QA, admin debug, and database inspection workflows.",
+  "version": "0.2.5",
+  "description": "Claude Code plugin for live SuperAgent text and voice QA, admin debug, and database inspection.",
   "author": {
     "name": "SuperAgent",
     "email": "engineering@superagent.estate",
