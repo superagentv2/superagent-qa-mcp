@@ -25,7 +25,10 @@ export class VoiceSpringClient {
     const result = await this.call("/v1/livekit/token", "POST", {
       userId: this.config.userId, participantName: "User", timeZone: this.config.timeZone,
       ...(isDev ? { origin: "qa_mcp" } : {}),
-      ...(draft && { ...draft, modeStyle: "fast", initLlmProvider: "openai", initLlmModel: "gpt-4.1-mini" }),
+      ...draft,
+      ...(draft && draft.workflow !== "lease" && {
+        modeStyle: "fast", initLlmProvider: "openai", initLlmModel: "gpt-4.1-mini",
+      }),
     }, signal, evidenceToken);
     if (!result || ![result.token, result.url, result.roomName].every(value => typeof value === "string" && value.length)) {
       throw new Error("Spring returned an invalid LiveKit token response");

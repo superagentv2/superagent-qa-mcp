@@ -244,6 +244,7 @@ const draftId = "abcd1234-5678-4234-9234-abcdef123456";
 const dealId = "abcd1234-5678-4234-9234-abcdef123457";
 const parentCounterId = "abcd1234-5678-4234-9234-abcdef123458";
 for (const [workflow, optionalIds, appFields] of [
+  ["lease", {}, { workflow: "lease", action: "edit", documentId: draftId }],
   ["purchase", { dealId }, { initialAction: "EDIT_CONTRACT", contractId: draftId, dealId }],
   ["bba", { dealId }, { initialAction: "EDIT_BBA", contractId: draftId, dealId }],
   ["tra", { dealId }, {
@@ -266,7 +267,8 @@ for (const [workflow, optionalIds, appFields] of [
     assert.equal(result.isError, undefined);
     assert.deepEqual(JSON.parse(f.requests[0].body), {
       userId: "qa-user", participantName: "User", timeZone: "Africa/Tunis", origin: "qa_mcp",
-      ...appFields, modeStyle: "fast", initLlmProvider: "openai", initLlmModel: "gpt-4.1-mini",
+      ...appFields,
+      ...(workflow !== "lease" && { modeStyle: "fast", initLlmProvider: "openai", initLlmModel: "gpt-4.1-mini" }),
     });
   });
 }
@@ -275,15 +277,13 @@ test("invalid voice start entries never request a token or reserve budget", asyn
   let reservations = 0;
   const f = fixture({ budget: { ...noLimit, reserve: async () => { reservations++; return null; } } });
   const client = await connectVoiceTools(t, f.calls);
-  const plainLease = await client.callTool({ name: "voice_call_start", arguments: { workflow: "lease", documentId: draftId } });
-  assert.equal(plainLease.isError, true);
-  assert.equal(JSON.parse(plainLease.content[0].text).blockedReason,
-    "Opening an existing plain lease draft by voice is not supported by the voice worker yet; start a new lease call instead.");
   for (const [args, message] of [
     [{ documentId: draftId }, /requires both workflow and documentId/],
     [{ workflow: "bba" }, /requires both workflow and documentId/],
     [{ workflow: "bba", documentId: " " }, /requires both workflow and documentId/],
     [{ workflow: "bba", documentId: draftId, parentCounterId }, /only supported for counter-offer drafts/],
+    [{ workflow: "lease", documentId: "draft" }, /must be the Lease API leaseId UUID/],
+    [{ workflow: "lease", documentId: draftId, parentCounterId }, /only supported for counter-offer drafts/],
     [{ workflow: "purchase", documentId: "draft" }, /must be a UUID/],
     [{ workflow: "purchase_counter_offer", documentId: "draft" }, /must be a UUID/],
     [{ workflow: "unknown" }, /workflow/],
