@@ -33,7 +33,8 @@ export async function readVoiceCost(environment: Environment, roomName: string):
                 + COALESCE(output_tokens, 0) * $5::numeric) / 1000000
             END AS estimated_usd
           FROM superagent_text_assistant.text_assistant_aicallusage
-          WHERE service = 'voice' AND (thread_id = $1 OR (
+          WHERE service = 'voice' AND transport IS DISTINCT FROM 'codex'
+            AND (thread_id = $1 OR (
             $2::boolean
             AND created_at >= date_trunc('day', CURRENT_TIMESTAMP, 'UTC')
             AND created_at < date_trunc('day', CURRENT_TIMESTAMP, 'UTC') + interval '24 hours'))

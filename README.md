@@ -643,8 +643,9 @@ origin as `qa_mcp`.
 
 Hang-up disconnects first, then reads voice usage from
 `superagent_text_assistant.text_assistant_aicallusage` via the evidence database. The
-optional report includes this room's cost and today's DEV voice total in UTC,
-both labeled `so far` because usage rows can arrive after the call ends.
+optional report shows OpenAI API spend for this room and today's DEV voice
+total in UTC. Codex-routed calls are excluded. Both totals are labeled `so far`
+because usage rows can arrive after the call ends.
 Stored costs take precedence over the configured Realtime estimates.
 `estimated` identifies totals containing estimates, and `unpricedRows` counts
 rows excluded from the dollar subtotal. Failed or slow lookups omit `cost`.

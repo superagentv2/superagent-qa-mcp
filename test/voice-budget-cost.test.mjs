@@ -75,20 +75,24 @@ test("PostgreSQL initializes the budget at first use, serializes starts, and agg
   await db.query(`
     CREATE TABLE superagent_text_assistant.text_assistant_aicallusage (
       created_at timestamptz, environment text, service text, thread_id text, model text,
-      input_tokens bigint, uncached_tokens bigint, cached_tokens bigint, output_tokens bigint, cost_usd numeric
+      input_tokens bigint, uncached_tokens bigint, cached_tokens bigint, output_tokens bigint, cost_usd numeric,
+      transport text
     );
     INSERT INTO superagent_text_assistant.text_assistant_aicallusage VALUES
-      (now(), 'local', 'voice', 'room', 'gpt-realtime-2.1', 10000, 8000, 2000, 2000, 0.12),
-      (now(), 'local', 'voice', 'room', 'gpt-realtime-2.1-2026-12-01', 100000, NULL, 20000, 4000, NULL),
-      (now(), 'local', 'voice', 'room', 'unknown', 100000, NULL, 0, 4000, NULL),
-      (now(), 'PROD', 'voice', 'other-room', 'extraction', NULL, NULL, NULL, NULL, 0.13),
-      (now() - interval '24 hours', 'local', 'voice', 'room', 'extraction', NULL, NULL, NULL, NULL, 0.02),
-      (now(), 'local', 'text', 'room', 'text', NULL, NULL, NULL, NULL, 100),
-      (now() - interval '24 hours', 'local', 'voice', 'staging-room', 'extraction', NULL, NULL, NULL, NULL, 100);
+      (now(), 'local', 'voice', 'room', 'gpt-realtime-2.1', 10000, 8000, 2000, 2000, 0.12, 'api'),
+      (now(), 'local', 'voice', 'room', 'gpt-realtime-2.1-2026-12-01', 100000, NULL, 20000, 4000, NULL, NULL),
+      (now(), 'local', 'voice', 'room', 'unknown', 100000, NULL, 0, 4000, NULL, 'api'),
+      (now(), 'PROD', 'voice', 'other-room', 'extraction', NULL, NULL, NULL, NULL, 0.13, 'api'),
+      (now() - interval '24 hours', 'local', 'voice', 'room', 'extraction', NULL, NULL, NULL, NULL, 0.02, NULL),
+      (now(), 'local', 'text', 'room', 'text', NULL, NULL, NULL, NULL, 100, 'api'),
+      (now() - interval '24 hours', 'local', 'voice', 'staging-room', 'extraction', NULL, NULL, NULL, NULL, 100, 'api'),
+      (now(), 'local', 'voice', 'room', 'extraction', NULL, NULL, NULL, NULL, 1, 'codex'),
+      (now(), 'local', 'voice', 'room', 'extraction', NULL, NULL, NULL, NULL, NULL, 'codex'),
+      (now(), 'local', 'voice', 'staging-room', 'gpt-realtime-2.1', 100000, NULL, 20000, 4000, NULL, 'codex');
     UPDATE superagent_text_assistant.text_assistant_aicallusage
     SET thread_id = 'sha256:' || encode(sha256(convert_to(thread_id, 'UTF8')), 'hex');
     INSERT INTO superagent_text_assistant.text_assistant_aicallusage VALUES
-      (now() - interval '24 hours', 'local', 'voice', 'room', 'extraction', NULL, NULL, NULL, NULL, 100)
+      (now() - interval '24 hours', 'local', 'voice', 'room', 'extraction', NULL, NULL, NULL, NULL, 100, 'api')
   `);
   assert.deepEqual(await readVoiceCost("DEV", "room"), {
     scope: "so far", call: { usd: 0.532, estimated: true, unpricedRows: 1 },
