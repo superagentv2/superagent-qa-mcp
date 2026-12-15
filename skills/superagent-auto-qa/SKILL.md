@@ -35,6 +35,10 @@ For interactive text and voice conversations, read
 Each live voice call costs about $0.40 in OpenAI usage. Text conversations are free (they run on Codex).
 - Prove logic first with unit tests, then with text_conversation_* when the behaviour is shared with text. Use voice_call_* only for voice-specific behaviour or the final check of a fix.
 - Make at most one voice call per fix or verification. Plan the turns before starting.
+- One call per ticket, not per case: chain all test cases into one scripted call where the flow allows. Use a separate call only when a case needs a fresh call state.
+- After a fix, re-run only the case that failed. Do not replay cases that already passed.
+- Never run voice calls in parallel. Finish one call before starting the next.
+- Verify cases whose logic is shared with text (extraction, field plans, prompts, tool rules) with text_conversation_*. Voice calls cover only voice-specific behaviour.
 - To investigate a past call, read its trace (qa_room_trace_get, qa_room_logs_get, qa_room_events_list) instead of making a new call.
 - Voice calls share a budget per rolling window. If voice_call_start refuses, stop and report to your coordinator; do not retry.
 
