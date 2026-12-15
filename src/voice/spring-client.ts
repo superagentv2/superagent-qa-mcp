@@ -1,12 +1,17 @@
+import { loadEvidenceBackendConfig, type Environment } from "../config.js";
 import type { VoiceConfig } from "./types.js";
 
 export class VoiceSpringClient {
   constructor(private config: VoiceConfig, private request: typeof fetch = fetch) {}
 
-  private async call(path: string, method: string, body?: unknown, signal?: AbortSignal) {
+  private async call(path: string, method: string, body?: unknown, signal?: AbortSignal, evidenceToken?: string) {
     const response = await this.request(`${this.config.backendUrl.replace(/\/$/, "")}${path}`, {
       method, signal,
-      headers: { "Content-Type": "application/json", "X-API-Key": this.config.apiKey },
+      headers: {
+        "Content-Type": "application/json", "X-API-Key": this.config.apiKey,
+        ...(evidenceToken ? { "X-QA-Evidence-Token": evidenceToken } : {}),
+      },
+      ...(evidenceToken ? { redirect: "error" as const } : {}),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     // Never return response bodies or transport errors that may contain credentials.
@@ -14,10 +19,11 @@ export class VoiceSpringClient {
     return response.json();
   }
 
-  async token(signal?: AbortSignal): Promise<{ token: string; url: string; roomName: string }> {
+  async token(signal?: AbortSignal, environment?: Environment): Promise<{ token: string; url: string; roomName: string }> {
+    const evidenceToken = environment === "DEV" ? loadEvidenceBackendConfig("DEV").backendToken : undefined;
     const result = await this.call("/v1/livekit/token", "POST", {
       userId: this.config.userId, participantName: "User", timeZone: this.config.timeZone, origin: "qa_mcp",
-    }, signal);
+    }, signal, evidenceToken);
     if (!result || ![result.token, result.url, result.roomName].every(value => typeof value === "string" && value.length)) {
       throw new Error("Spring returned an invalid LiveKit token response");
     }

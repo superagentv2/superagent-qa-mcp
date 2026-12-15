@@ -189,7 +189,7 @@ export class VoiceCallManager {
       signal?.throwIfAborted();
       if (!call.active) throw new Error("Call ended while checking the budget");
       failureCategory = "token_request_failed";
-      const token = await call.spring.token(signal);
+      const token = await call.spring.token(signal, environment);
       call.result.roomName = token.roomName;
       if (!call.active) throw new Error("Call ended during token request");
       failureCategory = "livekit_connect_failed";

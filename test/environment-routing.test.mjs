@@ -95,8 +95,21 @@ test("voice defaults to DEV and binds explicit STAGING through RTC, transcript a
   assert.deepEqual(f.requests.map(r => [new URL(r.url).hostname, r.headers["X-API-Key"]]), [
     ["dev.invalid", "DEV-3"], ["staging.invalid", "STAGING-3"],
   ]);
+  assert.equal(f.requests[0].headers["X-QA-Evidence-Token"], settings.EVIDENCE_DEV_BACKEND_TOKEN);
+  assert.equal(f.requests[0].redirect, "error");
+  assert.equal(f.requests[1].headers["X-QA-Evidence-Token"], undefined);
+  assert.doesNotMatch(JSON.stringify({ dev, end }), /(?:dev|staging)-evidence-token/);
   assert.deepEqual(JSON.parse(f.requests[1].body), { userId: "STAGING-4", participantName: "User", timeZone: "Africa/Tunis", origin: "qa_mcp" });
   assert.deepEqual(f.connections.map(c => c.url), ["wss://dev.invalid", "wss://staging.invalid"]);
+});
+
+test("DEV voice start still works without a configured evidence token", async t => {
+  environment(t, { ...settings, EVIDENCE_DEV_BACKEND_TOKEN: "" });
+  const f = voice();
+  const start = await f.calls.start();
+  assert.equal(start.greeting, "Hello");
+  assert.equal(f.requests[0].headers["X-QA-Evidence-Token"], undefined);
+  await f.calls.hangUp(start.callId);
 });
 
 for (const env of ["DEV", "STAGING"]) {
