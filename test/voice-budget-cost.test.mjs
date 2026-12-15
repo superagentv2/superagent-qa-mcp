@@ -78,13 +78,17 @@ test("PostgreSQL initializes the budget at first use, serializes starts, and agg
       input_tokens bigint, uncached_tokens bigint, cached_tokens bigint, output_tokens bigint, cost_usd numeric
     );
     INSERT INTO superagent_text_assistant.text_assistant_aicallusage VALUES
-      (now(), 'DEV', 'voice', 'room', 'gpt-realtime-2.1', 10000, 8000, 2000, 2000, 0.12),
-      (now(), 'DEV', 'voice', 'room', 'gpt-realtime-2.1-2026-12-01', 100000, NULL, 20000, 4000, NULL),
-      (now(), 'DEV', 'voice', 'room', 'unknown', 100000, NULL, 0, 4000, NULL),
-      (now(), 'DEV', 'voice', 'other-room', 'extraction', NULL, NULL, NULL, NULL, 0.13),
-      (now() - interval '1 day', 'DEV', 'voice', 'room', 'extraction', NULL, NULL, NULL, NULL, 0.02),
-      (now(), 'DEV', 'text', 'room', 'text', NULL, NULL, NULL, NULL, 100),
-      (now(), 'PROD', 'voice', 'staging-room', 'extraction', NULL, NULL, NULL, NULL, 100)
+      (now(), 'local', 'voice', 'room', 'gpt-realtime-2.1', 10000, 8000, 2000, 2000, 0.12),
+      (now(), 'local', 'voice', 'room', 'gpt-realtime-2.1-2026-12-01', 100000, NULL, 20000, 4000, NULL),
+      (now(), 'local', 'voice', 'room', 'unknown', 100000, NULL, 0, 4000, NULL),
+      (now(), 'PROD', 'voice', 'other-room', 'extraction', NULL, NULL, NULL, NULL, 0.13),
+      (now() - interval '24 hours', 'local', 'voice', 'room', 'extraction', NULL, NULL, NULL, NULL, 0.02),
+      (now(), 'local', 'text', 'room', 'text', NULL, NULL, NULL, NULL, 100),
+      (now() - interval '24 hours', 'local', 'voice', 'staging-room', 'extraction', NULL, NULL, NULL, NULL, 100);
+    UPDATE superagent_text_assistant.text_assistant_aicallusage
+    SET thread_id = 'sha256:' || encode(sha256(convert_to(thread_id, 'UTF8')), 'hex');
+    INSERT INTO superagent_text_assistant.text_assistant_aicallusage VALUES
+      (now() - interval '24 hours', 'local', 'voice', 'room', 'extraction', NULL, NULL, NULL, NULL, 100)
   `);
   assert.deepEqual(await readVoiceCost("DEV", "room"), {
     scope: "so far", call: { usd: 0.532, estimated: true, unpricedRows: 1 },

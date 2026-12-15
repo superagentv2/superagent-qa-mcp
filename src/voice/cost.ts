@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { loadVoiceCostRates, type Environment } from "../config.js";
 import { readEvidenceDatabase } from "../evidence.js";
 
@@ -14,12 +15,13 @@ type CostRow = {
 
 export async function readVoiceCost(environment: Environment, roomName: string): Promise<VoiceCostReport> {
   const rates = loadVoiceCostRates();
-  const query = (env: Environment, room: string | null, includeToday: boolean) =>
+  const threadId = `sha256:${createHash("sha256").update(roomName, "utf8").digest("hex")}`;
+  const query = (env: Environment, callThreadId: string | null, includeToday: boolean) =>
     readEvidenceDatabase(env, async db => {
       const { rows: [row] } = await db.query<CostRow>(`
         WITH usage AS (
           SELECT thread_id = $1 AS in_call,
-            $2::boolean AND environment = 'DEV' AND
+            $2::boolean AND
               created_at >= date_trunc('day', CURRENT_TIMESTAMP, 'UTC') AND
               created_at < date_trunc('day', CURRENT_TIMESTAMP, 'UTC') + interval '24 hours' AS in_today,
             cost_usd,
@@ -32,7 +34,7 @@ export async function readVoiceCost(environment: Environment, roomName: string):
             END AS estimated_usd
           FROM superagent_text_assistant.text_assistant_aicallusage
           WHERE service = 'voice' AND (thread_id = $1 OR (
-            $2::boolean AND environment = 'DEV'
+            $2::boolean
             AND created_at >= date_trunc('day', CURRENT_TIMESTAMP, 'UTC')
             AND created_at < date_trunc('day', CURRENT_TIMESTAMP, 'UTC') + interval '24 hours'))
         )
@@ -44,12 +46,12 @@ export async function readVoiceCost(environment: Environment, roomName: string):
           COALESCE(bool_or(estimated_usd IS NOT NULL) FILTER (WHERE in_today), false) AS today_estimated,
           (count(*) FILTER (WHERE in_today AND cost_usd IS NULL AND estimated_usd IS NULL))::int AS today_unpriced
         FROM usage
-      `, [room, includeToday, rates.uncached, rates.cached, rates.output]);
+      `, [callThreadId, includeToday, rates.uncached, rates.cached, rates.output]);
       return row;
     });
   const [call, today] = environment === "DEV"
-    ? await query("DEV", roomName, true).then(row => [row, row])
-    : await Promise.all([query(environment, roomName, false), query("DEV", null, true)]);
+    ? await query("DEV", threadId, true).then(row => [row, row])
+    : await Promise.all([query(environment, threadId, false), query("DEV", null, true)]);
   return {
     scope: "so far",
     call: { usd: Number(call.call_usd), estimated: call.call_estimated, unpricedRows: call.call_unpriced },
