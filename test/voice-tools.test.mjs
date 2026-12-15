@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { EventEmitter } from "node:events";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { VoiceCallManager } from "../dist/voice/call-manager.js";
 import { NodeVoiceClient } from "../dist/voice/livekit-client.js";
 import { registerVoiceTools } from "../dist/voice/voice-tools.js";
@@ -215,14 +218,83 @@ test("tool surface has only requested inputs and cleanup on MCP close", async ()
   const f = fixture();
   registerVoiceTools(server, f.calls);
   assert.deepEqual([...registered.keys()], ["voice_call_budget", "voice_call_start", "voice_call_send_text", "voice_call_transcript", "voice_call_hang_up"]);
-  assert.deepEqual(Object.keys(registered.get("voice_call_start").schema), ["scenario", "environment"]);
+  assert.deepEqual(Object.keys(registered.get("voice_call_start").schema), ["scenario", "environment", "workflow", "documentId", "dealId", "parentCounterId"]);
   assert.deepEqual(Object.keys(registered.get("voice_call_send_text").schema), ["callId", "text"]);
   assert.deepEqual(Object.keys(registered.get("voice_call_hang_up").schema), ["callId"]);
   const result = await registered.get("voice_call_start").callback({}, { signal: new AbortController().signal });
   assert.ok(JSON.parse(result.content[0].text).callId);
+  assert.deepEqual(JSON.parse(f.requests[0].body), { userId: "qa-user", participantName: "User", timeZone: "Africa/Tunis", origin: "qa_mcp" });
   server.server.onclose();
   await tick();
   assert.equal(f.disconnected(), 1);
+});
+
+async function connectVoiceTools(t, calls) {
+  const server = new McpServer({ name: "voice-test", version: "1.0.0" });
+  registerVoiceTools(server, calls);
+  const client = new Client({ name: "voice-test-client", version: "1.0.0" });
+  t.after(async () => { await client.close(); await server.close(); });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  return client;
+}
+
+const draftId = "abcd1234-5678-4234-9234-abcdef123456";
+const dealId = "abcd1234-5678-4234-9234-abcdef123457";
+const parentCounterId = "abcd1234-5678-4234-9234-abcdef123458";
+for (const [workflow, optionalIds, appFields] of [
+  ["purchase", { dealId }, { initialAction: "EDIT_CONTRACT", contractId: draftId, dealId }],
+  ["bba", { dealId }, { initialAction: "EDIT_BBA", contractId: draftId, dealId }],
+  ["tra", { dealId }, {
+    initialAction: "EDIT_TRA", contractId: draftId, dealId, productFamily: "LEASE", workflow: "tra", action: "edit", documentId: draftId,
+  }],
+  ["lease_counter_offer", { dealId, parentCounterId }, {
+    initialAction: "EDIT_COUNTER_OFFER", contractId: draftId, dealId, parentCounterId,
+    productFamily: "LEASE", workflow: "lease_counter_offer", action: "edit", documentId: draftId,
+  }],
+  ["purchase_counter_offer", { dealId, parentCounterId }, {
+    initialAction: "EDIT_COUNTER_OFFER", contractId: draftId, dealId, parentCounterId,
+  }],
+  ["purchase_counter_offer", {}, { initialAction: "EDIT_COUNTER_OFFER", contractId: draftId }],
+]) {
+  const label = optionalIds.dealId ? workflow : `${workflow} without optional IDs`;
+  test(`voice start matches the app token body for ${label}`, async t => {
+    const f = fixture();
+    const client = await connectVoiceTools(t, f.calls);
+    const result = await client.callTool({ name: "voice_call_start", arguments: { workflow, documentId: draftId, ...optionalIds } });
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(JSON.parse(f.requests[0].body), {
+      userId: "qa-user", participantName: "User", timeZone: "Africa/Tunis", origin: "qa_mcp",
+      ...appFields, modeStyle: "fast", initLlmProvider: "openai", initLlmModel: "gpt-4.1-mini",
+    });
+  });
+}
+
+test("invalid voice start entries never request a token or reserve budget", async t => {
+  let reservations = 0;
+  const f = fixture({ budget: { ...noLimit, reserve: async () => { reservations++; return null; } } });
+  const client = await connectVoiceTools(t, f.calls);
+  const plainLease = await client.callTool({ name: "voice_call_start", arguments: { workflow: "lease", documentId: draftId } });
+  assert.equal(plainLease.isError, true);
+  assert.equal(JSON.parse(plainLease.content[0].text).blockedReason,
+    "Opening an existing plain lease draft by voice is not supported by the voice worker yet; start a new lease call instead.");
+  for (const [args, message] of [
+    [{ documentId: draftId }, /requires both workflow and documentId/],
+    [{ workflow: "bba" }, /requires both workflow and documentId/],
+    [{ workflow: "bba", documentId: " " }, /requires both workflow and documentId/],
+    [{ workflow: "bba", documentId: draftId, parentCounterId }, /only supported for counter-offer drafts/],
+    [{ workflow: "purchase", documentId: "draft" }, /must be a UUID/],
+    [{ workflow: "purchase_counter_offer", documentId: "draft" }, /must be a UUID/],
+    [{ workflow: "unknown" }, /workflow/],
+    [{ workflow: "bba", documentId: 7 }, /documentId/],
+  ]) {
+    const result = await client.callTool({ name: "voice_call_start", arguments: args });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, message);
+  }
+  assert.equal(f.requests.length, 0);
+  assert.equal(reservations, 0);
 });
 
 test("a connection completing after cancellation is immediately disconnected", async () => {

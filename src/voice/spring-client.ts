@@ -1,5 +1,5 @@
 import { loadEvidenceBackendConfig, type Environment } from "../config.js";
-import type { VoiceConfig } from "./types.js";
+import type { VoiceConfig, VoiceDraftTokenFields } from "./types.js";
 
 export class VoiceSpringClient {
   constructor(private config: VoiceConfig, private request: typeof fetch = fetch) {}
@@ -19,12 +19,13 @@ export class VoiceSpringClient {
     return response.json();
   }
 
-  async token(signal?: AbortSignal, environment?: Environment): Promise<{ token: string; url: string; roomName: string }> {
+  async token(signal?: AbortSignal, environment?: Environment, draft?: VoiceDraftTokenFields): Promise<{ token: string; url: string; roomName: string }> {
     const isDev = environment === "DEV";
     const evidenceToken = isDev ? loadEvidenceBackendConfig("DEV").backendToken : undefined;
     const result = await this.call("/v1/livekit/token", "POST", {
       userId: this.config.userId, participantName: "User", timeZone: this.config.timeZone,
       ...(isDev ? { origin: "qa_mcp" } : {}),
+      ...(draft && { ...draft, modeStyle: "fast", initLlmProvider: "openai", initLlmModel: "gpt-4.1-mini" }),
     }, signal, evidenceToken);
     if (!result || ![result.token, result.url, result.roomName].every(value => typeof value === "string" && value.length)) {
       throw new Error("Spring returned an invalid LiveKit token response");

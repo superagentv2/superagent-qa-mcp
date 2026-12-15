@@ -6,7 +6,7 @@ import { VoiceCallBudget, voiceBudgetRefusal, voiceBudgetUnavailable } from "./b
 import { optionalVoiceCost, readVoiceCost, type VoiceCostReport } from "./cost.js";
 import { createNodeVoiceClient } from "./livekit-client.js";
 import { VoiceSpringClient } from "./spring-client.js";
-import type { VoiceCallResult, VoiceEndResult, VoiceClient, VoiceClientFactory, VoiceConfig, VoiceEvent, VoiceTurn } from "./types.js";
+import type { VoiceCallResult, VoiceEndResult, VoiceClient, VoiceClientFactory, VoiceConfig, VoiceDraftTokenFields, VoiceEvent, VoiceTurn } from "./types.js";
 
 type Call = {
   result: VoiceCallResult;
@@ -153,7 +153,7 @@ export class VoiceCallManager {
     return call.disconnecting;
   }
 
-  async start(scenario?: string, signal?: AbortSignal, environment: Environment = "DEV") {
+  async start(scenario?: string, signal?: AbortSignal, environment: Environment = "DEV", draft?: VoiceDraftTokenFields) {
     if ([...this.calls.values()].some(call => call.active)) throw new Error("Hang up the active call before starting another");
     // Snapshot settings and the Spring client for this call's entire lifetime.
     const config = { ...(typeof this.config === "function" ? this.config(environment)
@@ -189,7 +189,7 @@ export class VoiceCallManager {
       signal?.throwIfAborted();
       if (!call.active) throw new Error("Call ended while checking the budget");
       failureCategory = "token_request_failed";
-      const token = await call.spring.token(signal, environment);
+      const token = await call.spring.token(signal, environment, draft);
       call.result.roomName = token.roomName;
       if (!call.active) throw new Error("Call ended during token request");
       failureCategory = "livekit_connect_failed";

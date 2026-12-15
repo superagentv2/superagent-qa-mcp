@@ -34,6 +34,7 @@ For interactive text and voice conversations, read
 ## Cost rules for live voice calls
 Each live voice call costs about $0.40 in OpenAI usage. Text conversations are free (they run on Codex).
 - Prove logic first with unit tests, then with text_conversation_* when the behaviour is shared with text. Use voice_call_* only for voice-specific behaviour or the final check of a fix.
+- To test a late step in Purchase, BBA, TRA, or a Lease or Purchase counter-offer, set up or locate the draft with `text_conversation_*` (free) or the database, then call `voice_call_start` with `workflow` and `documentId`. Include `dealId` if known and `parentCounterId` when the counter has a parent. Plain Lease draft entry is unsupported.
 - Make at most one voice call per fix or verification. Plan the turns before starting.
 - One call per ticket, not per case: chain all test cases into one scripted call where the flow allows. Use a separate call only when a case needs a fresh call state.
 - After a fix, re-run only the case that failed. Do not replay cases that already passed.

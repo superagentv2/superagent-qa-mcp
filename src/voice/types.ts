@@ -1,6 +1,17 @@
 import type { Environment } from "../config.js";
 import type { InteractionLog } from "../qa-run/logs.js";
 
+export type VoiceDraftTokenFields = {
+  initialAction: "EDIT_CONTRACT" | "EDIT_BBA" | "EDIT_TRA" | "EDIT_COUNTER_OFFER";
+  contractId: string;
+  dealId?: string;
+  parentCounterId?: string;
+  productFamily?: "LEASE";
+  workflow?: "tra" | "lease_counter_offer";
+  action?: "edit";
+  documentId?: string;
+};
+
 export type VoiceTurn = {
   role: "user" | "assistant";
   text: string;
