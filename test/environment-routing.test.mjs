@@ -99,7 +99,12 @@ test("voice defaults to DEV and binds explicit STAGING through RTC, transcript a
   assert.equal(f.requests[0].redirect, "error");
   assert.equal(f.requests[1].headers["X-QA-Evidence-Token"], undefined);
   assert.doesNotMatch(JSON.stringify({ dev, end }), /(?:dev|staging)-evidence-token/);
-  assert.deepEqual(JSON.parse(f.requests[1].body), { userId: "STAGING-4", participantName: "User", timeZone: "Africa/Tunis", origin: "qa_mcp" });
+  assert.deepEqual(JSON.parse(f.requests[0].body), {
+    userId: "DEV-4", participantName: "User", timeZone: "Africa/Tunis", origin: "qa_mcp",
+  });
+  assert.deepEqual(JSON.parse(f.requests[1].body), {
+    userId: "STAGING-4", participantName: "User", timeZone: "Africa/Tunis",
+  });
   assert.deepEqual(f.connections.map(c => c.url), ["wss://dev.invalid", "wss://staging.invalid"]);
 });
 
@@ -109,6 +114,7 @@ test("DEV voice start still works without a configured evidence token", async t 
   const start = await f.calls.start();
   assert.equal(start.greeting, "Hello");
   assert.equal(f.requests[0].headers["X-QA-Evidence-Token"], undefined);
+  assert.equal(JSON.parse(f.requests[0].body).origin, "qa_mcp");
   await f.calls.hangUp(start.callId);
 });
 

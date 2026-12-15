@@ -20,9 +20,11 @@ export class VoiceSpringClient {
   }
 
   async token(signal?: AbortSignal, environment?: Environment): Promise<{ token: string; url: string; roomName: string }> {
-    const evidenceToken = environment === "DEV" ? loadEvidenceBackendConfig("DEV").backendToken : undefined;
+    const isDev = environment === "DEV";
+    const evidenceToken = isDev ? loadEvidenceBackendConfig("DEV").backendToken : undefined;
     const result = await this.call("/v1/livekit/token", "POST", {
-      userId: this.config.userId, participantName: "User", timeZone: this.config.timeZone, origin: "qa_mcp",
+      userId: this.config.userId, participantName: "User", timeZone: this.config.timeZone,
+      ...(isDev ? { origin: "qa_mcp" } : {}),
     }, signal, evidenceToken);
     if (!result || ![result.token, result.url, result.roomName].every(value => typeof value === "string" && value.length)) {
       throw new Error("Spring returned an invalid LiveKit token response");

@@ -638,7 +638,7 @@ PostgreSQL transaction to serialize starts across instances. It records a start
 immediately before requesting a room token. An attempted token request retains
 its slot even if startup fails, since Spring may have created the room. A full
 budget blocks the call before requesting a room. If the store is unavailable,
-the call proceeds and the MCP logs a warning. Token requests identify their
+the call proceeds and the MCP logs a warning. DEV token requests identify their
 origin as `qa_mcp`.
 
 Hang-up disconnects first, then reads voice usage from
