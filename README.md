@@ -50,11 +50,9 @@ local configs; use `MCP_TOKEN` going forward.
 
 The `EVIDENCE_*` settings enable read-only room, template, and Text Sessions tools. DEV and
 STAGING are selected explicitly on every call; STAGING is the production data
-schema. Each database URL should use a dedicated SELECT-only PostgreSQL role
-with access solely to its matching schema. Queries are fixed and parameterized,
-run in `BEGIN READ ONLY`, and have an eight-second statement timeout. The
-configured credentials use the direct PostgreSQL endpoint because the existing
-`app` connection pool rejects newly created database roles. Set
+schema. Evidence queries are fixed and parameterized, run in `BEGIN READ ONLY`,
+and have an eight-second statement timeout. The existing DEV connection also
+supports the QA voice budget writes described below. Set
 `QA_DATABASE_CA_CERT_B64` to the base64-encoded managed-cluster CA certificate
 in the QA MCP GitHub environment. Node verifies the database TLS chain against
 that CA; the database certificate uses the cluster's internal name, so hostname
@@ -618,10 +616,38 @@ base, including `/api` when applicable), `QA_VOICE_API_KEY_DEV` / `_STAGING`, an
 The API key authenticates to Spring; the configured user ID supplies caller identity.
 No Clerk token or LiveKit administrative credentials are needed.
 
+- `voice_call_budget({})` → `{used, limit, windowMinutes, nextFreeSlotUtc}`. The next UTC opening is null when a slot is already available.
 - `voice_call_start({scenario?, environment?})` → `{callId, roomName, environment, greeting}` after readiness and greeting completion; startup waits up to the product's existing 15-second workflow-initialization window after readiness for greeting speech to complete. `greeting` is the completed initial speech or `null` at the deadline; a greeting that completes later remains in the transcript.
 - `voice_call_send_text({callId, text})` → `{reply, turns, handoffs, ...}` after completed transcription streams and the replying agent's listening state.
 - `voice_call_transcript({callId})` → captured turns, logs, handoffs, bound environment, and active state.
-- `voice_call_hang_up({callId})` → `{callId, environment, state, transcript, logs, blockedReason?}`.
+- `voice_call_hang_up({callId})` → `{callId, environment, state, transcript, logs, blockedReason?, cost?}`.
+
+Every DEV and STAGING start through this MCP shares one rolling budget. Configure:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `QA_VOICE_CALL_LIMIT` | `6` | Maximum starts in the window |
+| `QA_VOICE_CALL_WINDOW_MINUTES` | `120` | Rolling window in minutes |
+| `QA_VOICE_REALTIME_UNCACHED_INPUT_USD_PER_M` | `4.00` | Estimated USD per million uncached input tokens |
+| `QA_VOICE_REALTIME_CACHED_INPUT_USD_PER_M` | `0.40` | Estimated USD per million cached input tokens |
+| `QA_VOICE_REALTIME_OUTPUT_USD_PER_M` | `16.00` | Estimated USD per million output tokens |
+
+All instances use `EVIDENCE_DEV_DATABASE_URL` for the budget, including STAGING
+starts. The MCP creates `qa_mcp.voice_call_start` on first use and uses a
+PostgreSQL transaction to serialize starts across instances. It records a start
+immediately before requesting a room token. An attempted token request retains
+its slot even if startup fails, since Spring may have created the room. A full
+budget blocks the call before requesting a room. If the store is unavailable,
+the call proceeds and the MCP logs a warning. Token requests identify their
+origin as `qa_mcp`.
+
+Hang-up disconnects first, then reads voice usage from
+`superagent_text_assistant.text_assistant_aicallusage` via the evidence database. The
+optional report includes this room's cost and today's DEV voice total in UTC,
+both labeled `so far` because usage rows can arrive after the call ends.
+Stored costs take precedence over the configured Realtime estimates.
+`estimated` identifies totals containing estimates, and `unpricedRows` counts
+rows excluded from the dollar subtotal. Failed or slow lookups omit `cost`.
 
 Only one call is active per MCP session; its call IDs cannot be used from another
 session. Hang up before opening another call. Transcript data is in memory for the

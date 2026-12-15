@@ -7,6 +7,8 @@ import { registerVoiceTools } from "../dist/voice/voice-tools.js";
 
 const config = { backendUrl: "https://spring.invalid/api", apiKey: "secret-test-key", userId: "qa-user", timeZone: "Africa/Tunis" };
 const turn = (identity, text) => ({ type: "text", identity, text, at: new Date().toISOString() });
+const noLimit = { reserve: async () => null, status: async () => ({ used: 0, limit: 6, windowMinutes: 120, nextFreeSlotUtc: null }) };
+const noCost = async () => undefined;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function fixture(options = {}) {
   const requests = [];
@@ -34,15 +36,15 @@ function fixture(options = {}) {
     }
     assert.fail("Only the token endpoint should be requested");
   };
-  const calls = new VoiceCallManager(options.config ?? config, async cb => { emit = cb; return client; }, request);
+  const calls = new VoiceCallManager(options.config ?? config, async cb => { emit = cb; return client; }, request, options.budget ?? noLimit, options.cost ?? noCost);
   return { calls, requests, client, emit: event => emit(event), disconnected: () => disconnected };
 }
 
-test("ordinary call uses API key and only the web payload; hang-up returns only interaction evidence", async () => {
+test("ordinary call uses the API key and marks the QA origin; hang-up returns interaction evidence", async () => {
   const f = fixture();
   const started = await f.calls.start("lease smoke");
   assert.equal(started.greeting, "Hello");
-  assert.deepEqual(JSON.parse(f.requests[0].body), { userId: "qa-user", participantName: "User", timeZone: "Africa/Tunis" });
+  assert.deepEqual(JSON.parse(f.requests[0].body), { userId: "qa-user", participantName: "User", timeZone: "Africa/Tunis", origin: "qa_mcp" });
   assert.equal(f.requests[0].headers["X-API-Key"], config.apiKey);
   assert.equal(f.requests[0].headers.Authorization, undefined);
   const response = await f.calls.send(started.callId, "I need a lease");
@@ -212,7 +214,7 @@ test("tool surface has only requested inputs and cleanup on MCP close", async ()
   const server = { server: {}, tool: (name, description, schema, callback) => registered.set(name, { schema, callback }) };
   const f = fixture();
   registerVoiceTools(server, f.calls);
-  assert.deepEqual([...registered.keys()], ["voice_call_start", "voice_call_send_text", "voice_call_transcript", "voice_call_hang_up"]);
+  assert.deepEqual([...registered.keys()], ["voice_call_budget", "voice_call_start", "voice_call_send_text", "voice_call_transcript", "voice_call_hang_up"]);
   assert.deepEqual(Object.keys(registered.get("voice_call_start").schema), ["scenario", "environment"]);
   assert.deepEqual(Object.keys(registered.get("voice_call_send_text").schema), ["callId", "text"]);
   assert.deepEqual(Object.keys(registered.get("voice_call_hang_up").schema), ["callId"]);
@@ -241,8 +243,9 @@ test("MCP close during token request prevents any later room connection", async 
   let tokenReady;
   let factories = 0;
   const request = () => new Promise(resolve => { tokenReady = resolve; });
-  const calls = new VoiceCallManager(config, async () => { factories++; throw new Error("Must not create RTC"); }, request);
+  const calls = new VoiceCallManager(config, async () => { factories++; throw new Error("Must not create RTC"); }, request, noLimit, noCost);
   const pending = calls.start();
+  await tick();
   await calls.close();
   tokenReady(Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }));
   const result = await pending;
@@ -430,7 +433,7 @@ test("Node stream opened before publish stays out of the send reply when it comp
   const old = agent("legacy");
   room.remoteParticipants.set(old.identity, old);
   const calls = new VoiceCallManager(config, async emit => new NodeVoiceClient(room, emit, 1, 4),
-    async () => Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }));
+    async () => Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }), noLimit, noCost);
   const starting = calls.start();
   await tick();
   const handler = room.handlers.get("lk.transcription");
@@ -523,7 +526,7 @@ test("greeting completing within the 15-second window returns captured text", as
   const room = new FakeRoom();
   room.remoteParticipants.set("legacy", agent("legacy"));
   const calls = new VoiceCallManager(config, async emit => new NodeVoiceClient(room, emit, 1, 4),
-    async () => Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }));
+    async () => Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }), noLimit, noCost);
   let completed = false;
   const starting = calls.start().then(result => { completed = true; return result; });
   await tick();
@@ -613,7 +616,7 @@ test("speaking then listening before transcription still waits for the completed
   const initial = agent("legacy");
   room.remoteParticipants.set("legacy", initial);
   const calls = new VoiceCallManager(config, async emit => new NodeVoiceClient(room, emit, 1, 4),
-    async () => Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }));
+    async () => Response.json({ token: "token", url: "wss://rtc.invalid", roomName: "room" }), noLimit, noCost);
   let completed = false;
   const starting = calls.start().then(result => { completed = true; return result; });
   await tick();
@@ -680,4 +683,86 @@ test("speech before any listening state establishes readiness for the 15-second 
     assert.equal(result.status, undefined);
     await f.calls.hangUp(result.callId);
   } finally { await f.calls.close(); }
+});
+
+test("shared budget tool is read-only and exhausted starts never request a room", async () => {
+  const status = { used: 6, limit: 6, windowMinutes: 120, nextFreeSlotUtc: "2026-12-15T17:00:00.000Z" };
+  let reservations = 0;
+  const budget = {
+    status: async () => status,
+    reserve: async () => { reservations++; return status; },
+  };
+  const f = fixture({ budget });
+  const tools = new Map();
+  registerVoiceTools({ server: {}, tool: (name, _description, _schema, callback) => tools.set(name, callback) }, f.calls);
+  const budgetResult = await tools.get("voice_call_budget")();
+  assert.deepEqual(JSON.parse(budgetResult.content[0].text), status);
+  assert.equal(reservations, 0);
+  const result = await tools.get("voice_call_start")({}, {});
+  const blocked = JSON.parse(result.content[0].text);
+  assert.equal(result.isError, true);
+  assert.equal(blocked.roomName, "");
+  assert.equal(blocked.blockedReason,
+    "Voice call budget exhausted: 6 per 120 minutes (6 used). Next slot opens at 2026-12-15T17:00:00.000Z (UTC). Stop and report to your coordinator; do not retry.");
+  assert.equal(f.requests.length, 0);
+  assert.equal(reservations, 1);
+});
+
+test("unavailable budget allows the call and logs a warning without database details", async t => {
+  const logger = t.mock.method(console, "error", () => {});
+  const budget = { reserve: async () => { throw new Error("private database URL"); } };
+  const f = fixture({ budget });
+  const result = await f.calls.start();
+  assert.equal(result.greeting, "Hello");
+  assert.equal(f.requests.length, 1);
+  const { logs } = f.calls.transcript(result.callId);
+  assert.ok(logs.some(log => log.level === "warn" && log.message.includes("Proceeding without a budget check")));
+  const message = JSON.parse(logger.mock.calls[0].arguments[0]);
+  assert.equal(message.event, "voice_budget_unavailable");
+  assert.equal(message.level, "warn");
+  assert.doesNotMatch(JSON.stringify({ logs, message }), /private database URL/);
+  await f.calls.hangUp(result.callId);
+});
+
+test("hang-up reports available cost after disconnect and ignores failing or slow lookups", async t => {
+  const report = {
+    scope: "so far", call: { usd: 0.41, estimated: true, unpricedRows: 0 },
+    todayDev: { usd: 18.5, estimated: true, unpricedRows: 0 }, todayTimeZone: "UTC",
+  };
+  const successful = fixture({ cost: async (env, room) => {
+    assert.equal(successful.disconnected(), 1);
+    assert.equal(env, "DEV");
+    assert.equal(room, "room-123");
+    return report;
+  } });
+  const call = await successful.calls.start();
+  assert.deepEqual((await successful.calls.hangUp(call.callId)).cost, report);
+
+  const failed = fixture({ cost: async () => { throw new Error("private database URL"); } });
+  const failedCall = await failed.calls.start();
+  const result = await failed.calls.hangUp(failedCall.callId);
+  assert.equal(failed.disconnected(), 1);
+  assert.equal(result.state, "ended");
+  assert.equal("cost" in result, false);
+  assert.doesNotMatch(JSON.stringify(result), /private database URL/);
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const slow = fixture({ cost: () => new Promise(() => {}) });
+  const slowCall = await slow.calls.start();
+  const pending = slow.calls.hangUp(slowCall.callId);
+  await tick();
+  assert.equal(slow.disconnected(), 1);
+  t.mock.timers.tick(1500);
+  assert.equal("cost" in await pending, false);
+});
+
+test("closing a session while its budget is checked prevents a room request", async () => {
+  let reserve;
+  const budget = { reserve: () => new Promise(resolve => { reserve = resolve; }) };
+  const f = fixture({ budget });
+  const starting = f.calls.start();
+  await f.calls.close();
+  reserve(null);
+  assert.equal((await starting).status, "blocked");
+  assert.equal(f.requests.length, 0);
 });

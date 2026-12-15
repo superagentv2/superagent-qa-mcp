@@ -26,6 +26,29 @@ export function loadVoiceConfig(environment: Environment = "DEV"): VoiceConfig {
   };
 }
 
+export function loadVoiceBudgetConfig() {
+  const positiveInteger = (value: string | undefined, fallback: number) => {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallback;
+  };
+  return {
+    limit: positiveInteger(process.env.QA_VOICE_CALL_LIMIT, 6),
+    windowMinutes: positiveInteger(process.env.QA_VOICE_CALL_WINDOW_MINUTES, 120),
+  };
+}
+
+export function loadVoiceCostRates() {
+  const rate = (value: string | undefined, fallback: number) => {
+    const parsed = Number(value?.trim() || fallback);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  };
+  return {
+    uncached: rate(process.env.QA_VOICE_REALTIME_UNCACHED_INPUT_USD_PER_M, 4),
+    cached: rate(process.env.QA_VOICE_REALTIME_CACHED_INPUT_USD_PER_M, 0.4),
+    output: rate(process.env.QA_VOICE_REALTIME_OUTPUT_USD_PER_M, 16),
+  };
+}
+
 export type QaMcpConfig = EvidenceBackendConfig & {
   qaRunnerUrl: string;
   mcpToken: string;

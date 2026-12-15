@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { appendLog, capLogMessage } from "../qa-run/logs.js";
 import type { Environment } from "../config.js";
+import { logEvent } from "../logger.js";
+import { VoiceCallBudget, voiceBudgetRefusal, voiceBudgetUnavailable } from "./budget.js";
+import { optionalVoiceCost, readVoiceCost, type VoiceCostReport } from "./cost.js";
 import { createNodeVoiceClient } from "./livekit-client.js";
 import { VoiceSpringClient } from "./spring-client.js";
 import type { VoiceCallResult, VoiceEndResult, VoiceClient, VoiceClientFactory, VoiceConfig, VoiceEvent, VoiceTurn } from "./types.js";
@@ -29,10 +32,18 @@ type Call = {
 const WORKFLOW_INITIALIZATION_TIMEOUT_MS = 15_000;
 const now = () => new Date().toISOString();
 
+const sharedBudget = new VoiceCallBudget();
+type Budget = Pick<VoiceCallBudget, "reserve" | "status">;
+
 export class VoiceCallManager {
   private calls = new Map<string, Call>();
   constructor(private config: VoiceConfig | ((environment: Environment) => VoiceConfig),
-    private factory: VoiceClientFactory = createNodeVoiceClient, private request: typeof fetch = fetch) {}
+    private factory: VoiceClientFactory = createNodeVoiceClient, private request: typeof fetch = fetch,
+    private budget: Budget = sharedBudget, private cost: typeof readVoiceCost = readVoiceCost) {}
+
+  budgetStatus() {
+    return this.budget.status();
+  }
 
   private log(call: Call, message: string, level = "info", source = "qa-client") {
     appendLog(call.result.logs, { source, level, message, at: now() });
@@ -162,6 +173,21 @@ export class VoiceCallManager {
       const backend = new URL(config.backendUrl);
       if (!["https:", "http:"].includes(backend.protocol) || backend.username || backend.password) throw new Error("Invalid backend URL");
       signal?.throwIfAborted();
+      let exhausted;
+      try {
+        exhausted = await this.budget.reserve(call.result.callId, signal);
+      } catch {
+        if (signal?.aborted) signal.throwIfAborted();
+        this.log(call, `${voiceBudgetUnavailable} Proceeding without a budget check.`, "warn");
+        logEvent("voice_budget_unavailable", { level: "warn", environment, call_id: call.result.callId });
+      }
+      if (exhausted) {
+        this.blocked(call, voiceBudgetRefusal(exhausted));
+        await this.disconnect(call);
+        return structuredClone(call.result);
+      }
+      signal?.throwIfAborted();
+      if (!call.active) throw new Error("Call ended while checking the budget");
       failureCategory = "token_request_failed";
       const token = await call.spring.token(signal);
       call.result.roomName = token.roomName;
@@ -225,7 +251,7 @@ export class VoiceCallManager {
       transcript: call.result.transcript, handoffs: call.result.handoffs, logs: call.result.logs,
       blockedReason: call.result.blockedReason });
   }
-  async hangUp(callId: string): Promise<VoiceEndResult> {
+  async hangUp(callId: string): Promise<VoiceEndResult & { cost?: VoiceCostReport }> {
     const call = this.get(callId);
     if (!call.finalized) {
       call.ending = true;
@@ -233,7 +259,11 @@ export class VoiceCallManager {
       call.result.status = call.result.blockedReason ? "blocked" : "ended";
       call.finalized = true;
     }
+    const cost = call.result.roomName
+      ? await optionalVoiceCost(this.cost, call.result.environment, call.result.roomName)
+      : undefined;
     return structuredClone({ callId, environment: call.result.environment,
+      ...(cost ? { cost } : {}),
       state: call.result.blockedReason ? "blocked" : "ended",
       transcript: call.result.transcript, logs: call.result.logs,
       ...(call.result.blockedReason ? { blockedReason: call.result.blockedReason } : {}) });

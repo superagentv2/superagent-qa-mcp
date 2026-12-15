@@ -4,6 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { loadEvidenceBackendConfig, loadVoiceConfig } from "./config.js";
 import { textBackendUrl } from "./qa-run/text-client.js";
 import { databasePoolConfig } from "./database-connection.js";
+import { logEvent } from "./logger.js";
 
 type Environment = "DEV" | "STAGING";
 const environment = z.enum(["DEV", "STAGING"]);
@@ -37,6 +38,7 @@ function pool(env: Environment): Pool {
   if (!value) {
     value = new Pool(databasePoolConfig(url, { max: 1, connectionTimeoutMillis: 5000,
       idleTimeoutMillis: 5000, application_name: `superagent_qa_mcp_${env.toLowerCase()}` }));
+    value.on("error", () => logEvent("evidence_database_idle_error", { level: "warn", environment: env }));
     pools.set(env, value);
   }
   return value;
@@ -58,6 +60,8 @@ async function read<T>(env: Environment, fn: (client: PoolClient) => Promise<T>)
     client.release();
   }
 }
+
+export { pool as evidenceDatabasePool, read as readEvidenceDatabase };
 
 function cursorEncode(value: unknown): string { return Buffer.from(JSON.stringify(value)).toString("base64url"); }
 function cursorDecode(value: string | undefined, shape: z.ZodTypeAny): any {

@@ -47,7 +47,7 @@ function voice(config = loadVoiceConfig) {
     return Response.json(String(url).endsWith("/token")
       ? { token: `token-${new URL(url).hostname}`, url: `wss://${new URL(url).hostname}`, roomName: "room" }
       : { transcript: "Persisted reply" });
-  });
+  }, { reserve: async () => null }, async () => undefined);
   return { calls, requests, connections };
 }
 
@@ -95,7 +95,7 @@ test("voice defaults to DEV and binds explicit STAGING through RTC, transcript a
   assert.deepEqual(f.requests.map(r => [new URL(r.url).hostname, r.headers["X-API-Key"]]), [
     ["dev.invalid", "DEV-3"], ["staging.invalid", "STAGING-3"],
   ]);
-  assert.deepEqual(JSON.parse(f.requests[1].body), { userId: "STAGING-4", participantName: "User", timeZone: "Africa/Tunis" });
+  assert.deepEqual(JSON.parse(f.requests[1].body), { userId: "STAGING-4", participantName: "User", timeZone: "Africa/Tunis", origin: "qa_mcp" });
   assert.deepEqual(f.connections.map(c => c.url), ["wss://dev.invalid", "wss://staging.invalid"]);
 });
 
