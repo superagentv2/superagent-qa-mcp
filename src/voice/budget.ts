@@ -4,10 +4,12 @@ import { evidenceDatabasePool } from "../evidence.js";
 
 type BudgetConfig = ReturnType<typeof loadVoiceBudgetConfig>;
 export type VoiceBudgetStatus = {
+  enforced: boolean;
   used: number;
   limit: number;
   windowMinutes: number;
   nextFreeSlotUtc: string | null;
+  uncountedInWindow: number;
 };
 
 export class VoiceCallBudget {
@@ -17,16 +19,22 @@ export class VoiceCallBudget {
 
   private async count(db: PoolClient): Promise<VoiceBudgetStatus> {
     const { limit, windowMinutes } = this.config;
-    const { rows: [row] } = await db.query<{ used: number; next_free: Date | null }>(`
+    // Calls started while enforcement was off stay in the log but never count toward the limit.
+    const { rows: [row] } = await db.query<{ enforced: boolean; used: number; uncounted: number; next_free: Date | null }>(`
       WITH recent AS (
-        SELECT started_at FROM qa_mcp.voice_call_start
+        SELECT started_at, counted FROM qa_mcp.voice_call_start
         WHERE started_at > statement_timestamp() - make_interval(mins => $2)
       )
-      SELECT (SELECT count(*)::int FROM recent) AS used,
-        (SELECT started_at + make_interval(mins => $2) FROM recent
+      SELECT COALESCE((SELECT enforced FROM qa_mcp.voice_budget_setting WHERE id = 1), true) AS enforced,
+        (SELECT count(*)::int FROM recent WHERE counted) AS used,
+        (SELECT count(*)::int FROM recent WHERE NOT counted) AS uncounted,
+        (SELECT started_at + make_interval(mins => $2) FROM recent WHERE counted
          ORDER BY started_at DESC OFFSET ($1::int - 1) LIMIT 1) AS next_free
     `, [limit, windowMinutes]);
-    return { used: row.used, limit, windowMinutes, nextFreeSlotUtc: row.next_free?.toISOString() ?? null };
+    return {
+      enforced: row.enforced, used: row.used, limit, windowMinutes,
+      nextFreeSlotUtc: row.next_free?.toISOString() ?? null, uncountedInWindow: row.uncounted,
+    };
   }
 
   status(): Promise<VoiceBudgetStatus> {
@@ -37,9 +45,9 @@ export class VoiceCallBudget {
     return this.withStore(async db => {
       signal?.throwIfAborted();
       const status = await this.count(db);
-      if (status.used >= status.limit) return status;
+      if (status.enforced && status.used >= status.limit) return status;
       signal?.throwIfAborted();
-      await db.query("INSERT INTO qa_mcp.voice_call_start (call_id) VALUES ($1)", [callId]);
+      await db.query("INSERT INTO qa_mcp.voice_call_start (call_id, counted) VALUES ($1, $2)", [callId, status.enforced]);
       return null;
     });
   }
@@ -62,7 +70,22 @@ export class VoiceCallBudget {
           );
           CREATE INDEX IF NOT EXISTS voice_call_start_started_at_idx
             ON qa_mcp.voice_call_start (started_at);
+          ALTER TABLE qa_mcp.voice_call_start
+            ADD COLUMN IF NOT EXISTS counted boolean NOT NULL DEFAULT true;
+          CREATE TABLE IF NOT EXISTS qa_mcp.voice_budget_setting (
+            id smallint PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+            enforced boolean NOT NULL DEFAULT true,
+            limit_calls integer NOT NULL,
+            window_minutes integer NOT NULL,
+            updated_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+            updated_by text
+          );
         `);
+        // The admin dashboard owns enforced; this server owns the limit and window it applies.
+        await db.query(`
+          INSERT INTO qa_mcp.voice_budget_setting (id, limit_calls, window_minutes) VALUES (1, $1, $2)
+          ON CONFLICT (id) DO UPDATE SET limit_calls = EXCLUDED.limit_calls, window_minutes = EXCLUDED.window_minutes
+        `, [this.config.limit, this.config.windowMinutes]);
       }
       const result = await operation(db);
       await db.query("COMMIT");

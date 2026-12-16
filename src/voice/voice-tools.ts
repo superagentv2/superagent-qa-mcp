@@ -19,7 +19,7 @@ const draftEntries = {
 } as const satisfies Record<string, Omit<LegacyDraftTokenFields, "contractId"> | Omit<LeaseDraftTokenFields, "documentId">>;
 
 export function registerVoiceTools(server: McpServer, calls = new VoiceCallManager(loadVoiceConfig)) {
-  server.tool("voice_call_budget", "Read shared QA voice call budget usage and the next opening in UTC.", {},
+  server.tool("voice_call_budget", "Read shared QA voice call budget usage, whether the admin switch enforces the limit, and the next opening in UTC.", {},
     async () => {
       try { return json(await calls.budgetStatus()); }
       catch { return json({ status: "blocked", blockedReason: voiceBudgetUnavailable }); }

@@ -69,8 +69,23 @@ test("PostgreSQL initializes the budget at first use, serializes starts, and agg
   await db.query(`UPDATE qa_mcp.voice_call_start
     SET started_at = statement_timestamp() - interval '10 minutes'
     WHERE call_id = (SELECT call_id FROM qa_mcp.voice_call_start ORDER BY started_at LIMIT 1)`);
-  assert.deepEqual(await second.status(), { used: 1, limit: 2, windowMinutes: 10, nextFreeSlotUtc: null });
+  assert.deepEqual(await second.status(), { enforced: true, used: 1, limit: 2, windowMinutes: 10, nextFreeSlotUtc: null, uncountedInWindow: 0 });
   assert.equal(await second.reserve(randomUUID()), null);
+  const setting = await db.query("SELECT enforced, limit_calls, window_minutes FROM qa_mcp.voice_budget_setting WHERE id = 1");
+  assert.deepEqual(setting.rows[0], { enforced: true, limit_calls: 2, window_minutes: 10 });
+
+  // Switched off: starts are logged as uncounted and never refused; switching back on keeps the counted window.
+  await db.query("UPDATE qa_mcp.voice_budget_setting SET enforced = false WHERE id = 1");
+  for (let i = 0; i < 3; i++) assert.equal(await first.reserve(randomUUID()), null);
+  const off = await first.status();
+  assert.equal(off.enforced, false);
+  assert.equal(off.used, 2);
+  assert.equal(off.uncountedInWindow, 3);
+  await db.query("UPDATE qa_mcp.voice_budget_setting SET enforced = true WHERE id = 1");
+  const refused = await first.reserve(randomUUID());
+  assert.equal(refused.enforced, true);
+  assert.equal(refused.used, 2);
+  assert.equal(refused.uncountedInWindow, 3);
 
   await db.query(`
     CREATE TABLE superagent_text_assistant.text_assistant_aicallusage (

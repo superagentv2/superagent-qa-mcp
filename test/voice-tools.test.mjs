@@ -10,7 +10,7 @@ import { registerVoiceTools } from "../dist/voice/voice-tools.js";
 
 const config = { backendUrl: "https://spring.invalid/api", apiKey: "secret-test-key", userId: "qa-user", timeZone: "Africa/Tunis" };
 const turn = (identity, text) => ({ type: "text", identity, text, at: new Date().toISOString() });
-const noLimit = { reserve: async () => null, status: async () => ({ used: 0, limit: 6, windowMinutes: 120, nextFreeSlotUtc: null }) };
+const noLimit = { reserve: async () => null, status: async () => ({ enforced: true, used: 0, limit: 6, windowMinutes: 120, nextFreeSlotUtc: null, uncountedInWindow: 0 }) };
 const noCost = async () => undefined;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function fixture(options = {}) {
@@ -758,7 +758,7 @@ test("speech before any listening state establishes readiness for the 15-second 
 });
 
 test("shared budget tool is read-only and exhausted starts never request a room", async () => {
-  const status = { used: 6, limit: 6, windowMinutes: 120, nextFreeSlotUtc: "2026-12-15T17:00:00.000Z" };
+  const status = { enforced: true, used: 6, limit: 6, windowMinutes: 120, nextFreeSlotUtc: "2026-12-15T17:00:00.000Z", uncountedInWindow: 0 };
   let reservations = 0;
   const budget = {
     status: async () => status,
