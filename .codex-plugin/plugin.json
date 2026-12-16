@@ -1,6 +1,6 @@
 {
   "name": "superagent-qa",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Codex plugin for live SuperAgent text and voice QA, admin debug, and database inspection.",
   "author": {
     "name": "SuperAgent",

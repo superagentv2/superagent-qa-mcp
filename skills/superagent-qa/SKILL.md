@@ -25,8 +25,10 @@ run ends, `qa_text_conversation_reset` clears the stored history.
 Read the DEV profile with `qa_text_profile_get` and patch it with
 `qa_profile_update`. Use `qa_contacts_list`, `qa_contact_create`,
 `qa_contact_update`, and `qa_contact_delete` for contacts and
-`qa_text_bba_contacts_search` to verify BBA matching. The Olivia Smith DEV
-account belongs to a real colleague. Leave it alone.
+`qa_text_bba_contacts_search` to verify BBA matching. Text and voice QA run as
+the same DEV QA account (Samir Haddad, yopmail), so a draft prepared over text
+can be opened in a voice call. The Olivia Smith account belongs to a real
+colleague and is not used by QA. Leave it alone.
 
 ## Voice calls
 
@@ -54,6 +56,9 @@ runs on Codex (free).
 - Check `voice_call_budget` first. The default is six calls per rolling two
   hours, shared by everyone. If `voice_call_start` refuses, stop and report to
   your coordinator. Do not retry.
+- If `voice_call_budget` reports `enforced: false`, an admin has switched the
+  limit off for a large suite. Calls are not counted or blocked; the other cost
+  rules still apply.
 
 The optional hang-up cost report covers API usage only. See
 [interactive tools](references/interactive-run-tools.md) for lifecycle and
