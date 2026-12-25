@@ -44,8 +44,9 @@ for the six supported workflows and how to look up their IDs.
 
 ### Cost rules for live voice calls
 
-Each live voice call costs about $0.40 in OpenAI usage. QA voice extraction
-runs on Codex (free).
+On DEV, QA voice calls run on Codex (free), like text. A Purchase call also makes
+one or two small clause requests on DEV's own OpenAI key. Never test with a local
+script, replay or worker on an OpenAI API key.
 
 - Make at most one voice call per fix or verification. Plan the turns first.
   Use one scripted call per ticket and chain the cases where the flow allows.
